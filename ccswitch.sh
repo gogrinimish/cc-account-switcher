@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/usr/bin/env zsh
 
 # Multi-Account Switcher for Claude Code
 # Simple tool to manage and switch between multiple Claude Code accounts
@@ -120,16 +120,6 @@ write_json() {
     
     mv "$temp_file" "$file"
     chmod 600 "$file"
-}
-
-# Check Bash version (4.4+ required)
-check_bash_version() {
-    local version
-    version=$(bash --version | head -n1 | grep -oE '[0-9]+\.[0-9]+' | head -n1)
-    if ! awk -v ver="$version" 'BEGIN { exit (ver >= 4.4 ? 0 : 1) }'; then
-        echo "Error: Bash 4.4+ required (found $version)"
-        exit 1
-    fi
 }
 
 # Check dependencies
@@ -709,7 +699,6 @@ main() {
         exit 1
     fi
     
-    check_bash_version
     check_dependencies
     
     case "${1:-}" in
@@ -745,6 +734,6 @@ main() {
 }
 
 # Check if script is being sourced or executed
-if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+if [[ $ZSH_EVAL_CONTEXT != *:file* ]]; then
     main "$@"
 fi
