@@ -11,7 +11,7 @@ cd "$tmp/project dir"
 ln -s "$(command -v jq)" "$tmp/bin/jq"
 ln -s "$(command -v zsh)" "$tmp/bin/zsh"
 # No real CLI or Keychain commands on PATH, even if a mock is missing.
-for app in cat chmod mkdir mktemp mv rm date ln; do
+for app in awk cat chmod mkdir mktemp mv rm date ln; do
     ln -s "$(whence -p "$app")" "$tmp/bin/$app"
 done
 export PATH="$tmp/bin" CONTAINER=test PLATFORM=Linux
@@ -72,6 +72,15 @@ expect_failure 1 switch 1
 cat original > "$snapshot"
 login enterprise
 "$cc" --add-account corp
+# Listing modern entries must not read their snapshots, even with a legacy
+# entry sharing the email. Switching must still check the actual backup.
+modern="$HOME/.claude-switch-backup/configs/.claude-config-2-a@example.org.json"
+mv "$modern" saved-modern
+print -r -- '{"truncated":' > "$modern"
+"$cc" switch list > listing 2> errors
+[[ ! -s errors && "$(<listing)" == *'org=enterprise (active)'* ]]
+expect_failure 1 switch 1
+mv saved-modern "$modern"
 expect_failure 1 --switch-to ""
 expect_failure 1 switch a@example.org
 expect_failure 1 --remove-account a@example.org

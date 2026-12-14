@@ -193,20 +193,39 @@ setup_directories() {
 load_login() {
     config_file=$(get_claude_config_path)
     [[ -f "$config_file" ]] || return 0
-    current_config=$(cat "$config_file")
-    jq -se 'length == 1 and (.[0] | type == "object")' "$config_file" >/dev/null ||
-        fail "Invalid Claude configuration"
-    current_email=$(jq -r '.oauthAccount.emailAddress // empty' <<< "$current_config")
+    # Extract only the login once. Listing never needs the full config in Zsh.
+    local login filter='select(length == 1 and (.[0] | type == "object")) |
+        .[0].oauthAccount // {}'
+    if [[ "$action" == --list && -f "$SEQUENCE_FILE" ]]; then
+        login=$(jq -ecs "$filter" "$config_file") || fail "Invalid Claude configuration"
+    else
+        current_config=$(cat "$config_file")
+        login=$(jq -ecs "$filter" <<< "$current_config") || fail "Invalid Claude configuration"
+    fi
+    current_email=$(jq -r '.emailAddress // empty' <<< "$login")
     [[ -n "$current_email" ]] || return 0
     validate_email_path "$current_email"
-    current_uuid=$(jq -r '.oauthAccount.accountUuid // ""' <<< "$current_config")
-    current_org=$(jq -r '.oauthAccount.organizationUuid // ""' <<< "$current_config")
+    current_uuid=$(jq -r '.accountUuid // ""' <<< "$login")
+    current_org=$(jq -r '.organizationUuid // ""' <<< "$login")
     [[ -f "$SEQUENCE_FILE" ]] || return 0
 
-    local num saved
-    for num in $(jq -r --arg email "$current_email" '
-        .accounts | to_entries[] | select(.value.email == $email) | .key
-    ' "$SEQUENCE_FILE"); do
+    # Listing can identify modern accounts from the index. Mutating operations
+    # still verify snapshots before backing up or restoring a login.
+    local num saved candidates
+    candidates=$(jq -r --arg action "$action" --arg email "$current_email" \
+        --arg uuid "$current_uuid" --arg org "$current_org" '
+        .accounts | to_entries[] | select(.value.email == $email) |
+        if (.key | test("^[0-9]+$") | not) then error("Invalid account number")
+        elif $action == "--list" and .value.organizationUuid != null and .value.uuid != null
+        then select(.value.uuid == $uuid and .value.organizationUuid == $org) | "active-" + .key
+        else .key end
+    ' "$SEQUENCE_FILE")
+    for num in ${(f)candidates}; do
+        if [[ "$num" == active-<-> ]]; then
+            [[ -z "$current_number" ]] || fail "Multiple backups match this login"
+            current_number="${num#active-}"
+            continue
+        fi
         [[ "$num" == <-> ]] || fail "Invalid account number"
         # Older sequence files omit the organization. Read the original snapshot.
         if ! saved=$(read_account_config "$num" "$current_email"); then
@@ -323,14 +342,26 @@ read_account_config() {
         return
     fi
 
-    # Legacy Zsh echo expanded JSON escapes. Match quoted strings (including
-    # escaped quotes), re-escape literal controls inside them, then parse strictly.
-    # Keep this fallback in memory and never print jq errors containing file data.
-    if ! jq -Recs '
-        gsub("(?<str>\"(?:[^\"\\\\]++|\\\\.)*+\")";
-            .str | gsub("(?<ch>[\\x00-\\x1f])"; .ch | tojson | .[1:-1]))
-        | fromjson | {oauthAccount}
-    ' "$config_file" 2>/dev/null; then
+    # Old Zsh echo expanded JSON escapes. Scan once, tracking quoted strings
+    # across lines and skipping escaped quotes. Only jq decides if the result
+    # is valid. Never write repaired data to disk or log snapshot contents.
+    if ! LC_ALL=C awk '
+        BEGIN {
+            for (i = 1; i < 32; i++)
+                escape[sprintf("%c", i)] = sprintf("\\u%04x", i)
+        }
+        {
+            line = $0
+            while (match(line, /\\.|"|[\001-\037]/)) {
+                token = substr(line, RSTART, RLENGTH)
+                printf "%s", substr(line, 1, RSTART - 1)
+                if (token == "\"") quoted = !quoted
+                printf "%s", (quoted && token in escape) ? escape[token] : token
+                line = substr(line, RSTART + RLENGTH)
+            }
+            printf "%s%s", line, quoted ? "\\n" : "\n"
+        }
+    ' "$config_file" | jq -ecs 'select(length == 1) | .[0] | {oauthAccount}' 2>/dev/null; then
         print -ru2 -- "Warning: Cannot read Claude backup $config_file. Verify the saved JSON."
         return 1
     fi
