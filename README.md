@@ -1,127 +1,175 @@
-# Multi-Account Switcher for Claude Code
+# CC Switch
 
-A simple tool to manage and switch between multiple Claude Code accounts on macOS, Linux, and WSL.
+A lightweight CLI utility for switching Claude accounts and launching isolated Claude Code and Codex CLI profiles.
 
-## Features
+| Operation | What changes | When to use it |
+| --- | --- | --- |
+| `ccswitch switch team` | Replaces the shared Claude login and leaves the CLI closed | You want to keep using your default Claude settings and history |
+| `ccswitch launch claude team` | Starts Claude with a separate configuration directory | You want different logins open at the same time |
+| `ccswitch launch codex work` | Starts Codex with a separate home directory | You want separate personal and work sessions in the same checkout |
 
-- **Multi-account management**: Add, remove, and list Claude Code accounts
-- **Quick switching**: Switch between accounts with simple commands
-- **Cross-platform**: Works on macOS, Linux, and WSL
-- **Secure storage**: Uses system keychain (macOS) or protected files (Linux/WSL)
-- **Settings preservation**: Only switches authentication - your themes, settings, and preferences remain unchanged
+Account aliases and profile names are independent. Adding an account never populates a profile.
 
-## Installation
+## Installation and migration
 
-Download the script directly:
+Use Zsh (the bundled macOS shell works) and install the CLIs you plan to launch on your PATH.
+Shared Claude account commands also require `jq` (`brew install jq` on macOS or
+`sudo apt install zsh jq` on Ubuntu/Debian and WSL).
 
-```bash
-curl -O https://raw.githubusercontent.com/ming86/cc-account-switcher/main/ccswitch.sh
+Download the single executable script as before, or use the copy in this checkout.
+The download tracks main. To try this branch before merge, skip the curl command.
+
+```zsh
+curl -fLO https://raw.githubusercontent.com/ming86/cc-account-switcher/main/ccswitch.sh
 chmod +x ccswitch.sh
-```
-
-## Usage
-
-### Basic Commands
-
-```bash
-# Add current account to managed accounts
-./ccswitch.sh --add-account
-
-# List all managed accounts
-./ccswitch.sh --list
-
-# Switch to next account in sequence
-./ccswitch.sh --switch
-
-# Switch to specific account by number or email
-./ccswitch.sh --switch-to 2
-./ccswitch.sh --switch-to user2@example.com
-
-# Remove an account
-./ccswitch.sh --remove-account user2@example.com
-
-# Show help
 ./ccswitch.sh --help
+
+# Optional installation as ccswitch
+mkdir -p "$HOME/.local/bin"
+install -m 755 ccswitch.sh "$HOME/.local/bin/ccswitch"
+export PATH="$HOME/.local/bin:$PATH"
 ```
 
-### First Time Setup
+Keep the PATH line in `~/.zshrc` if needed. To upgrade, replace the script and
+run `ccswitch --list`. Keep `~/.claude-switch-backup/` and existing Keychain
+entries in place. Old account numbers, sequence order and backup names still
+work. No credentials are migrated to launch profiles. To label an existing login,
+verify the active organization in Claude, close Claude and run `ccswitch --add-account team`.
 
-1. **Log into Claude Code** with your first account (make sure you're actively logged in)
-2. Run `./ccswitch.sh --add-account` to add it to managed accounts
-3. **Log out** and log into Claude Code with your second account
-4. Run `./ccswitch.sh --add-account` again
-5. Now you can switch between accounts with `./ccswitch.sh --switch`
-6. **Important**: After each switch, restart Claude Code to use the new authentication
+## Launch with native authentication
 
-> **What gets switched:** Only your authentication credentials change. Your themes, settings, preferences, and chat history remain exactly the same.
+Create profiles once. Choose names starting with a letter or digit, followed by
+letters, digits, underscores or hyphens. Use the exact spelling shown by `profile list`.
 
-## Requirements
-
-- Bash 4.4+
-- `jq` (JSON processor)
-
-### Installing Dependencies
-
-**macOS:**
-
-```bash
-brew install jq
+```zsh
+ccswitch profile add claude personal
+ccswitch profile add claude team
+ccswitch profile add claude enterprise
+ccswitch profile add codex personal
+ccswitch profile add codex work
+ccswitch profile list
 ```
 
-**Ubuntu/Debian:**
+Each new directory starts empty with owner-only access. Launch uses
+`CLAUDE_CONFIG_DIR=$HOME/.ccswitch/claude/<name>` for Claude and
+`CODEX_HOME=$HOME/.ccswitch/codex/<name>` for Codex. It sets the selected
+variable only for the launched process. It never copies credentials, MCP
+configuration, or settings from another profile or edits the default login.
 
-```bash
-sudo apt install jq
+```zsh
+ccswitch launch claude personal
+ccswitch launch claude team
+ccswitch launch claude enterprise
+ccswitch launch codex personal login
+ccswitch launch codex work login
+ccswitch launch codex work
 ```
 
-## How It Works
+Follow the native login prompts in each profile. For Claude, use `/login` if
+needed and choose the intended organization through the approved sign-in flow.
+Follow any SSO or device requirements. Check `/status` before working.
 
-The switcher stores account authentication data separately:
+Everything after the profile is passed directly to the CLI. Launch uses
+`exec`, preserving the working directory, terminal, signals and exit status.
+A missing executable returns 127.
 
-- **macOS**: Credentials in Keychain, OAuth info in `~/.claude-switch-backup/`
-- **Linux/WSL**: Both credentials and OAuth info in `~/.claude-switch-backup/` with restricted permissions
+```zsh
+ccswitch launch claude enterprise --resume
+ccswitch launch claude enterprise --resume "session-id"
+ccswitch launch claude enterprise --continue
+ccswitch launch claude enterprise --model opus
+ccswitch launch claude enterprise update
+ccswitch launch codex work resume --last
+ccswitch launch codex personal --help
+ccswitch launch codex work exec "Review this code"
+```
 
-When switching accounts, it:
+Native commands retain their normal side effects. For example, an update can
+change a shared CLI installation.
 
-1. Backs up the current account's authentication data
-2. Restores the target account's authentication data
-3. Updates Claude Code's authentication files
+### Remove a profile
 
-## Troubleshooting
+Close sessions and use the profile's native logout first if you want to clear
+stored credentials (`/logout` in Claude or `ccswitch launch codex work logout`).
+Back up anything you want to keep. `ccswitch profile remove codex work`
+permanently deletes that directory, including local history and settings,
+only after you enter `y` or `Y`. Removal leaves external credential stores
+alone. Reusing a profile path may find an earlier Keychain entry.
 
-### If a switch fails
+### Isolation and macOS Keychain
 
-- Check that you have accounts added: `./ccswitch.sh --list`
-- Verify Claude Code is closed before switching
-- Try switching back to your original account
+- [Claude's authentication guide](https://code.claude.com/docs/en/authentication#credential-management)
+  documents separate macOS Keychain entries per `CLAUDE_CONFIG_DIR`. Linux
+  and macOS file fallback use a credentials file under that directory.
+  Older versions may behave differently.
+- [Codex local state and history](https://developers.openai.com/codex/config-advanced/)
+  follow `CODEX_HOME`. [Codex authentication](https://developers.openai.com/codex/auth/)
+  can use a file or an OS credential store. The current
+  [direct keyring implementation](https://github.com/openai/codex/blob/main/codex-rs/login/src/auth/storage.rs)
+  derives its key from the canonical home path. Other versions and backends can differ.
+- Profiles separate CLI state within one OS account. They share the checkout,
+  project configuration, shell environment, browser sign-in, and access to OS
+  services. Environment credentials, credential helpers, MCP servers, project
+  settings and native overrides can select shared resources. Check these before
+  use. CC Switch does not strip managed settings or override Enterprise policy.
+  Use your organization's required environment for confidential work.
 
-### If you can't add an account
+## Switch the shared Claude account
 
-- Make sure you're logged into Claude Code first
-- Check that you have `jq` installed
-- Verify you have write permissions to your home directory
+**Changing authentication may affect every active session sharing the default
+configuration.** Close those sessions first. Run one switch at a time. These
+commands always target the default Claude locations, even if your shell sets
+`CLAUDE_CONFIG_DIR`.
 
-### If Claude Code doesn't recognize the new account
+1. Sign in to the default Claude Code session. Verify the account and organization
+   with `/status`, then exit and run `ccswitch --add-account team`.
+2. Repeat using the other authorized login and `ccswitch --add-account enterprise`.
+3. Switch, restart Claude manually, and verify `/status` again.
 
-- Make sure you restarted Claude Code after switching
-- Check the current account: `./ccswitch.sh --list` (look for "(active)")
+```zsh
+ccswitch switch list                 # also --list
+ccswitch switch                      # also --switch, rotates to the next account
+ccswitch switch team                 # also --switch-to team
+ccswitch --switch-to 2
+ccswitch --switch-to user@example.com
+ccswitch --add-account               # alias optional
+ccswitch --remove-account team       # confirms before removing the backup
+```
 
-## Cleanup/Uninstall
+Aliases follow profile naming rules, must be unique and cannot be all digits
+or `list`. Repeating `--add-account <alias>` updates the current login's label
+and snapshot. Use a number or alias when an email matches multiple accounts.
+Rotation saves an unmanaged active login first. Run switch again to rotate.
 
-To stop using this tool and remove all data:
+CC Switch compares email, account UUID and organization UUID from local
+`oauthAccount` data, including older snapshots. It restores the saved credentials
+and merges only `oauthAccount` into the current configuration. The active marker
+reflects local metadata. **It cannot confirm server-side organization selection.**
+If Claude exposes identical metadata for two organizations, aliases cannot
+distinguish them. Use separate launch profiles and verify native login instead.
+Expired or revoked credentials require native reauthentication. Follow managed
+sign-in requirements and use launch if shared credential restoration is disallowed.
 
-1. Note your current active account: `./ccswitch.sh --list`
-2. Remove the backup directory: `rm -rf ~/.claude-switch-backup`
-3. Delete the script: `rm ccswitch.sh`
+Shared mode retains the original `~/.claude/.claude.json` lookup with
+`~/.claude.json` fallback. The sequence and full configuration snapshots live
+under `~/.claude-switch-backup/`. macOS shared mode uses the legacy
+`Claude Code-credentials` Keychain service and numbered backup entries.
+It does not manage macOS file-fallback logins. Linux/WSL uses
+`~/.claude/.credentials.json` and protected backup files. Treat snapshots as
+sensitive. Keep them private and out of version control.
 
-Your current Claude Code login will remain active.
+## Verification
 
-## Security Notes
+Run `/bin/zsh tests/run.zsh` with jq installed. Tests use a temporary home,
+mock provider commands and a fake Keychain.
 
-- Credentials stored in macOS Keychain or files with 600 permissions
-- Authentication files are stored with restricted permissions (600)
-- The tool requires Claude Code to be closed during account switches
+For a live check, record your default identities first. Open two terminals in
+the same checkout. Launch Claude team and enterprise separately, sign in with
+the intended organizations and compare `/status` and `--resume` histories
+after reopening both. Repeat with Codex personal and work using `/status`
+and `resume`. Verify the default CLIs still show their original logins. Stop
+if a profile unexpectedly inherits another identity or history.
 
 ## License
 
-MIT License - see LICENSE file for details
+[MIT](LICENSE)
