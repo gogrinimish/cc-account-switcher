@@ -54,6 +54,22 @@ login team
 # Simulate the original format and add another organization under the same email.
 jq 'del(.accounts["1"].alias,.accounts["1"].organizationUuid)' "$sequence" > old
 mv old "$sequence"
+# The old Zsh writer used echo, expanding JSON escapes into literal controls.
+snapshot="$HOME/.claude-switch-backup/configs/.claude-config-1-a@example.org.json"
+legacy=$(jq '.history = "line one\nline two\twith \"quotes\""' "$snapshot")
+echo "$legacy" > "$snapshot"
+cat "$snapshot" > original
+"$cc" switch list > listing 2> errors
+[[ ! -s errors && "$(<listing)" == *'(active)'* ]]
+/usr/bin/cmp original "$snapshot"
+# Unrecoverable JSON should produce a filename, never the snapshot contents.
+print -r -- '{"history":"private-marker' > "$snapshot"
+"$cc" --list > listing 2> errors
+[[ "$(<listing)" == *'a@example.org'* && "$(<errors)" == *"$snapshot"* ]]
+[[ "$(<errors)" != *private-marker* ]]
+expect_failure 1 switch 1
+[[ "$(<"$credentials")" == fake-team ]]
+cat original > "$snapshot"
 login enterprise
 "$cc" --add-account corp
 expect_failure 1 --switch-to ""

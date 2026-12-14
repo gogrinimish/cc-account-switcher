@@ -209,7 +209,10 @@ load_login() {
     ' "$SEQUENCE_FILE"); do
         [[ "$num" == <-> ]] || fail "Invalid account number"
         # Older sequence files omit the organization. Read the original snapshot.
-        saved=$(read_account_config "$num" "$current_email")
+        if ! saved=$(read_account_config "$num" "$current_email"); then
+            [[ "$action" == --list || "$action" == --remove-account ]] && continue
+            fail "Cannot safely identify the current account"
+        fi
         [[ -n "$saved" ]] || continue
         if matches_login "$saved"; then
             [[ -z "$current_number" ]] || fail "Multiple backups match this login"
@@ -314,10 +317,22 @@ read_account_config() {
     local email="$2"
     local config_file="$BACKUP_DIR/configs/.claude-config-${account_num}-${email}.json"
 
-    if [[ -f "$config_file" ]]; then
-        cat "$config_file"
-    else
-        echo ""
+    [[ -f "$config_file" ]] || return 0
+    # Only oauthAccount is used. Never merge history or settings from a snapshot.
+    if jq -ecs 'select(length == 1) | .[0] | {oauthAccount}' "$config_file" 2>/dev/null; then
+        return
+    fi
+
+    # Legacy Zsh echo expanded JSON escapes. Match quoted strings (including
+    # escaped quotes), re-escape literal controls inside them, then parse strictly.
+    # Keep this fallback in memory and never print jq errors containing file data.
+    if ! jq -Recs '
+        gsub("(?<str>\"(?:[^\"\\\\]++|\\\\.)*+\")";
+            .str | gsub("(?<ch>[\\x00-\\x1f])"; .ch | tojson | .[1:-1]))
+        | fromjson | {oauthAccount}
+    ' "$config_file" 2>/dev/null; then
+        print -ru2 -- "Warning: Cannot read Claude backup $config_file. Verify the saved JSON."
+        return 1
     fi
 }
 
@@ -555,11 +570,11 @@ main() {
     check_dependencies
     local current_email="" current_number="" current_uuid="" current_org=""
     local current_config="{}" config_file
-    load_login
     (( $# <= 1 )) || fail "Too many arguments (see --help)"
     if [[ "$action" == switch && "${1:-}" == list ]]; then
         action=--list
     fi
+    load_login
     case "$action" in
         --add-account) cmd_add_account "$@" ;;
         --list) cmd_list ;;
