@@ -16,13 +16,19 @@ Use Zsh (the bundled macOS shell works) and install the CLIs you plan to launch 
 Shared Claude account commands also require `jq` (`brew install jq` on macOS or
 `sudo apt install zsh jq` on Ubuntu/Debian and WSL).
 
-Download the single executable script as before, or use the copy in this checkout.
-The download tracks main. To try this branch before merge, skip the curl command.
+If you don't have a checkout yet, clone this repository:
 
 ```zsh
-curl -fLO https://raw.githubusercontent.com/ming86/cc-account-switcher/main/ccswitch.sh
-chmod +x ccswitch.sh
-./ccswitch.sh --help
+git clone https://github.com/gogrinimish/cc-account-switcher.git
+cd cc-account-switcher
+```
+
+If you already have a checkout, use the script from the branch you want to test.
+Run the commands below from the repository root. Do not download a script into
+an existing checkout.
+
+```zsh
+/bin/zsh ./ccswitch.sh --help
 
 # Optional installation as ccswitch
 mkdir -p "$HOME/.local/bin"
