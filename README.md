@@ -93,6 +93,80 @@ ccswitch launch codex work exec "Review this code"
 Native commands retain their normal side effects. For example, an update can
 change a shared CLI installation.
 
+### Defaults, aliases and interactive selection
+
+`ccswitch launch claude` and `ccswitch launch codex` use that provider's
+saved default. With no default, a numbered menu opens in a terminal.
+Press Enter to cancel. A noninteractive launch with no selection fails
+without consuming stdin. Use an explicit name or `--default` in scripts.
+
+```zsh
+ccswitch profile alias claude enterprise corp
+ccswitch launch claude corp --resume
+ccswitch profile default claude corp
+ccswitch profile default codex work
+ccswitch profile list
+ccswitch launch claude
+ccswitch launch codex --default exec "Review this code"
+ccswitch launch claude --pick --continue
+ccswitch profile default claude          # show the current default
+ccswitch profile default claude --clear
+ccswitch profile unalias claude corp
+```
+
+`--pick` always opens the menu. Everything after a name, alias, `--pick` or
+`--default` goes to the CLI. Defaults only affect `ccswitch launch`. Running
+`claude` or `codex` directly still uses the CLI's ordinary configuration.
+
+Each provider keeps its aliases and default in a private `.profiles` file
+beside its profile directories. Aliases use the same naming rules as profiles.
+Use the original directory name to add an alias or remove a profile. Multiple
+aliases can refer to a profile. To change an alias, add the new one and
+remove the old one. This keeps the directory, Keychain path and history intact.
+The default refers to the directory and survives alias removal. Deleting a
+profile also clears its aliases and default. If a directory is moved outside
+CC Switch, remove stale aliases and clear its default before reusing the name.
+
+### Status and diagnostics
+
+```zsh
+ccswitch --version
+ccswitch status                  # all launch profiles
+ccswitch status claude           # one provider
+ccswitch status codex work       # one profile or alias
+ccswitch doctor
+```
+
+Status runs [Claude's `auth status`](https://code.claude.com/docs/en/cli-reference)
+or [Codex's `login status`](https://developers.openai.com/codex/cli/reference/)
+inside each selected profile. This can invoke the native credential store.
+It suppresses raw CLI output. With jq, it checks Claude's login JSON and
+configuration directory when reported and displays the organization if available.
+Codex reports login presence. A positive result does not verify server access,
+billing, remaining quota or organization membership. An inherited credential
+can affect the result. The command reports individual failures in its output.
+Use `ccswitch switch list` for shared Claude accounts.
+
+Doctor checks CLI availability, Zsh support, profile mappings, permissions,
+the shared index, snapshots, file-backed credential presence and pending
+operations. It does not launch providers, query Keychain or change settings.
+Missing optional CLIs produce warnings. Failed checks return a nonzero status.
+An empty installation needs no setup before running doctor.
+
+### Zsh tab completion
+
+After installing the executable as `ccswitch`, put the following in `~/.zshrc`
+after your shell framework initializes completion. If needed, initialize it
+first with `autoload -Uz compinit && compinit`.
+
+```zsh
+source <(ccswitch completion zsh)
+```
+
+Completion suggests commands, providers, applicable profile names and aliases,
+and shared account selectors. It reads local metadata only. It stops at the
+provider's native arguments.
+
 ### Remove a profile
 
 Close sessions and use the profile's native logout first if you want to clear
@@ -117,7 +191,9 @@ alone. Reusing a profile path may find an earlier Keychain entry.
   project configuration, shell environment, browser sign-in, and access to OS
   services. Environment credentials, credential helpers, MCP servers, project
   settings and native overrides can select shared resources. Check these before
-  use. CC Switch does not strip managed settings or override Enterprise policy.
+  use. Launch warns on stderr about common inherited authentication and routing
+  variables, showing only their names. The CLI still receives those variables.
+  CC Switch does not strip managed settings or override Enterprise policy.
   Use your organization's required environment for confidential work.
 
 ## Switch the shared Claude account
@@ -157,17 +233,59 @@ Expired or revoked credentials require native reauthentication. Follow managed
 sign-in requirements and use launch if shared credential restoration is disallowed.
 
 Shared mode retains the original `~/.claude/.claude.json` lookup with
-`~/.claude.json` fallback. The sequence and full configuration snapshots live
-under `~/.claude-switch-backup/`. macOS shared mode uses the legacy
+`~/.claude.json` fallback. The index and snapshots live under
+`~/.claude-switch-backup/`. New snapshots contain only `oauthAccount`.
+Existing full snapshots remain readable and are reduced when next saved.
+macOS shared mode uses the legacy
 `Claude Code-credentials` Keychain service and numbered backup entries.
 It does not manage macOS file-fallback logins. Linux/WSL uses
 `~/.claude/.credentials.json` and protected backup files. Treat snapshots as
 sensitive. Keep them private and out of version control.
 
+### If switching fails
+
+CC Switch uses the Zsh `zsh/system` module to lock shared account changes.
+The OS releases the lock when the process exits. Leave the `.lock` file in
+place. Claude itself does not participate in this lock. Close shared sessions
+before switching. CC Switch rejects symlinks in shared account storage and
+checks that the current user owns the files and directories it manages.
+
+A denied credential read or failed backup verification stops the switch.
+Unlock the Keychain or resolve file permissions before retrying. New file
+writes use private temporary files and same-directory renames. Updating the
+Keychain, Claude configuration and account index still takes separate steps.
+
+If a write fails, CC Switch attempts to restore the previous login. An
+interrupted switch or failed rollback can leave `pending-switch.json`, which
+holds only the two account numbers. While it exists, shared changes are
+blocked and the account list suppresses the active marker.
+
+1. Close default Claude sessions. Avoid logging in again or changing credentials.
+2. Run `ccswitch --recover`. It compares the live credential with the two saved
+   backups. On a unique match it updates the configuration and index to match
+   that login, which can be the previous or the requested account.
+3. Run `ccswitch switch list`, then verify the organization in Claude with `/status`.
+
+If credentials have changed or the match is ambiguous, recovery stops.
+Keep the marker and backups private. Restore a known consistent backup if
+available. Do not paste credentials into an issue or delete the marker to
+force a switch. Isolated launch profiles remain usable during recovery.
+
+An interrupted addition or confirmed removal uses a separate `pendingAccount`
+field in `sequence.json`. Run `ccswitch --recover` after fixing any access
+problem. It retains a complete backup if its credential and matching snapshot
+are present. If the credential is absent, it drops the incomplete record.
+It leaves the live login alone. A failed removal that retained the account
+can be retried with `--remove-account`.
+
 ## Verification
 
 Run `/bin/zsh tests/run.zsh` with jq installed. Tests use a temporary home,
-mock provider commands and a fake Keychain.
+mock provider commands and a fake Keychain. They exercise denied reads,
+competing writers, failed replacements, failed rollback and a forced exit
+between credential activation and configuration replacement. The suite
+also tests a terminal picker with `zsh/zpty`, profile metadata failures,
+redacted status responses, doctor checks and completion candidates.
 
 For a live check, record your default identities first. Open two terminals in
 the same checkout. Launch Claude team and enterprise separately, sign in with

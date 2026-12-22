@@ -5,7 +5,9 @@
 set -euo pipefail
 
 # Configuration
+readonly CC_VERSION="1.0.0-dev"
 readonly BACKUP_DIR="$HOME/.claude-switch-backup"
+readonly PENDING="$BACKUP_DIR/pending-switch.json"
 readonly SEQUENCE_FILE="$BACKUP_DIR/sequence.json"
 
 # Container detection
@@ -55,6 +57,8 @@ get_claude_config_path() {
 
     # Check primary location first
     if [[ -f "$primary_config" ]]; then
+        jq -se 'length == 1 and (.[0] | type == "object")' "$primary_config" >/dev/null ||
+            fail "Invalid primary Claude configuration"
         # Verify it has valid oauthAccount structure
         if jq -e '.oauthAccount' "$primary_config" >/dev/null 2>&1; then
             print -r -- "$primary_config"
@@ -82,65 +86,276 @@ confirm() {
     read -r answer && [[ "$answer" == [yY] ]]
 }
 
-profile_command() {
-    local action="$1" provider="${2:-}" name="${3:-}"
-    local root="$HOME/.ccswitch" base dir
-    shift
-    [[ "$HOME" == /* && ! -L "$root" ]] || fail "Unsafe profile root: $root"
-    if [[ "$action" == list ]]; then
-        (( $# == 0 )) || fail "Usage: ccswitch profile list"
-        for provider in claude codex; do
-            base="$root/$provider"
-            [[ ! -L "$base" ]] || fail "Unsafe provider directory: $base"
-            for dir in "$base"/*(N/); do
-                valid_name "${dir:t}" && print -r -- "$provider ${dir:t}"
-            done
-        done
-        return 0
-    fi
+# One private map per provider. Keys are aliases or the reserved .default.
+# Values always name a real directory, never another alias.
+load_profiles() {
+    local dir key value line
+    safe_file "$map_file" || fail "Unsafe profile metadata for $provider"
+    for dir in "$base"/*(N/); do
+        valid_name "${dir:t}" || continue
+        [[ -O "$dir" && ! -L "$dir" ]] || fail "Unsafe profile directory"
+        profiles+=("${dir:t}")
+    done
+    [[ -f "$map_file" ]] || return 0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        key="${line%% *}"
+        value="${line#* }"
+        [[ "$key" == .default ]] || valid_name "$key" || fail "Invalid alias metadata"
+        valid_name "$value" && [[ "$line" == "$key $value" ]] || fail "Invalid profile metadata"
+        [[ -z "${links[$key]-}" && ${profiles[(Ie)$key]} == 0 ]] || fail "Conflicting profile alias"
+        # Broken references can be cleared, but never rebound by recreating
+        # a missing directory while the stale name is still configured.
+        if [[ "$op" != unalias && ! ( "$op" == default && "$name" == --clear ) ]]; then
+            (( ${profiles[(Ie)$value]} )) || fail "Missing profile for $key"
+        fi
+        links[$key]="$value"
+    done < "$map_file"
+}
 
-    [[ "$provider" == claude || "$provider" == codex ]] || fail "Expected claude or codex"
-    valid_name "$name" || fail "Invalid profile name"
+save_profiles() {
+    local key content=""
+    for key in ${(ok)links}; do
+        content+="$key ${links[$key]}"$'\n'
+    done
+    atomic_write "$map_file" "$content" || fail "Could not save profile metadata"
+}
+
+profile_details() {
+    local key
+    [[ "${links[.default]-}" != "$1" ]] || print -rn -- " (default)"
+    for key in ${(ok)links}; do
+        if [[ "$key" != .default && "${links[$key]}" == "$1" ]]; then
+            print -rn -- " [$key]"
+        fi
+    done
+}
+
+pick_profile() {
+    local answer item i=0
+    (( $#profiles )) || fail "No $provider profiles. Use ccswitch profile add $provider <name>"
+    [[ -t 0 ]] || fail "Specify a profile or set a default when input is not a terminal"
+    for item in "${profiles[@]}"; do
+        print -ru2 -- "  $((++i)). $item$(profile_details "$item")"
+    done
+    print -rnu2 -- "Choose $provider profile (Enter cancels): "
+    IFS= read -r answer || fail "Cancelled"
+    [[ -n "$answer" ]] || fail "Cancelled"
+    for (( i=1; i <= $#profiles; i++ )); do
+        if [[ "$answer" == "$i" ]]; then
+            name="$profiles[$i]"
+            return
+        fi
+    done
+    fail "Invalid selection"
+}
+
+warn_overrides() {
+    local key
+    local -a overrides
+    case "$1" in
+        claude) overrides=(ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN
+            ANTHROPIC_BASE_URL CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY) ;;
+        codex) overrides=(OPENAI_API_KEY CODEX_API_KEY OPENAI_BASE_URL) ;;
+    esac
+    for key in "${overrides[@]}"; do
+        if [[ -n "${(P)key:-}" ]]; then
+            print -ru2 -- "Warning: inherited $key may override profile authentication or routing."
+        fi
+    done
+}
+
+# Never echo native diagnostic output. Codex may include a partial API key.
+profile_status() {
+    check_profile_directory "$base/$1"
+    local item="$1" response org="" state rc=0
+    if ! whence -p "$provider" >/dev/null; then
+        state="CLI missing"
+    else
+        case "$provider" in
+            claude)
+                response=$(CLAUDE_CONFIG_DIR="$base/$item" claude auth status </dev/null 2>/dev/null) || rc=$?
+                if (( rc == 0 )); then
+                    if ! whence -p jq >/dev/null; then
+                        state="CLI reports login (install jq to check details)"
+                    elif ! org=$(jq -ers --arg dir "$base/$item" '
+                        select(length == 1) | .[0] |
+                        select(.loggedIn == true and (.configDirectory // $dir) == $dir) |
+                        (.orgName // .orgId // "") | strings | gsub("[[:cntrl:]]"; "") | .[:100]
+                    ' <<< "$response" 2>/dev/null); then
+                        state="Login unconfirmed (check native status and profile path)"
+                        org=""
+                    fi
+                fi ;;
+            codex)
+                CODEX_HOME="$base/$item" codex login status </dev/null >/dev/null 2>&1 || rc=$? ;;
+        esac
+        case "$rc" in
+            0) state="${state:-Signed in}" ;;
+            1) state="Login unconfirmed" ;;
+            *) state="Check failed ($rc)" ;;
+        esac
+    fi
+    print -r -- "$provider $item$(profile_details "$item")  $state${org:+  $org}"
+}
+
+# Use provider-local variables so list/status can visit both independently.
+provider_command() {
+    local op="$1" provider="$2" name="${3-}" key item dir lock_fd
     shift 2
-    [[ "$action" == launch || $# == 0 ]] || fail "Unexpected profile arguments"
-    base="$root/$provider"
-    dir="$base/$name"
-    [[ ! -L "$base" && ! -L "$dir" ]] || fail "Refusing a symlinked profile path"
-    if [[ "$action" == add ]]; then
-        umask 077
+    local base="$root/$provider" map_file="$root/$provider/.profiles"
+    local -a profiles=()
+    local -A links=()
+    [[ "$provider" == claude || "$provider" == codex ]] || fail "Expected claude or codex"
+    safe_directory "$base" || fail "Unsafe provider directory"
+    if [[ "$op" == add ]]; then
+        valid_name "$name" && (( $# == 1 )) || fail "Usage: ccswitch profile add <provider> <name>"
         mkdir -p "$base"
         chmod 700 "$root" "$base"
-        mkdir "$dir" || fail "Could not create profile $dir"
-        print -r -- "Created $dir"
-        return
     fi
-
-    [[ -d "$dir" ]] || fail "Unknown profile. Create it with: ccswitch profile add $provider $name"
-    # Use the exact spelling even on case-insensitive filesystems (Keychain keys).
-    local entry
-    for entry in "$base"/*(N/); do
-        [[ "$entry" == "$dir" ]] && break
-    done
-    [[ "${entry:-}" == "$dir" ]] || fail "Use the exact profile name from profile list"
-    if [[ "$action" == remove ]]; then
-        if confirm "Permanently delete $dir and all its contents?"; then
-            [[ ! -L "$root" && ! -L "$base" && ! -L "$dir" ]] || fail "Profile path changed"
-            rm -rf -- "$dir"
-        else
-            print "Cancelled"
-        fi
-        return
-    fi
-
-    if ! whence -p "$provider" >/dev/null; then
-        print -ru2 -- "Error: $provider executable not found in PATH"
-        exit 127
-    fi
-    case "$provider" in
-        claude) export CLAUDE_CONFIG_DIR="$dir" ;;
-        codex) export CODEX_HOME="$dir" ;;
+    case "$op" in
+        add|remove|alias|unalias|default)
+            [[ -d "$base" ]] || fail "No profiles for $provider"
+            take_lock "$base/.lock" ;;
     esac
-    exec "$provider" "$@"
+    load_profiles
+    case "$op" in
+        choices)
+            if [[ "$name" != unalias ]]; then
+                for item in "${profiles[@]}"; do print -r -- "$item"; done
+            fi
+            if [[ "$name" != remove && "$name" != alias ]]; then
+                for item in ${(ok)links}; do
+                    [[ "$item" == .default ]] || print -r -- "$item"
+                done
+            fi
+            return 0 ;;
+        list)
+            for item in "${profiles[@]}"; do
+                print -r -- "$provider $item$(profile_details "$item")"
+            done
+            return 0 ;;
+        status)
+            (( $# <= 1 )) || fail "Usage: ccswitch status [provider [name]]"
+            warn_overrides "$provider"
+            if (( $# == 0 )); then
+                if (( ! $#profiles )); then
+                    print -r -- "$provider  No profiles"
+                fi
+                for item in "${profiles[@]}"; do profile_status "$item"; done
+                return 0
+            fi ;;
+        add)
+            [[ -z "${links[$name]-}" ]] || fail "Name already used by an alias"
+            mkdir "$base/$name" || fail "Could not create profile"
+            print -r -- "Created $base/$name"
+            return ;;
+        default)
+            if (( $# == 0 )); then
+                print -r -- "${links[.default]:-No default}"
+                return
+            elif [[ "$name" == --clear && $# == 1 ]]; then
+                unset 'links[.default]'
+                save_profiles
+                return
+            fi ;;
+        unalias)
+            valid_name "$name" && [[ $# == 1 && -n "${links[$name]-}" ]] || fail "Unknown alias"
+            unset "links[$name]"
+            save_profiles
+            return ;;
+        launch)
+            if (( $# == 0 )); then
+                name="${links[.default]:---pick}"
+            else
+                shift
+            fi
+            case "$name" in
+                --pick) pick_profile ;;
+                --default) name="${links[.default]-}"
+                    [[ -n "$name" ]] || fail "No default for $provider" ;;
+            esac ;;
+    esac
+
+    valid_name "$name" || fail "Invalid profile name"
+    case "$op" in
+        launch|status|default) name="${links[$name]:-$name}" ;;
+    esac
+    (( ${profiles[(Ie)$name]} )) || fail "Unknown profile. Use the exact name from profile list"
+    dir="$base/$name"
+    check_profile_directory "$dir"
+    case "$op" in
+        alias)
+            key="${2-}"
+            (( $# == 2 )) && valid_name "$key" || fail "Usage: ccswitch profile alias <provider> <name> <alias>"
+            [[ -z "${links[$key]-}" && ! -e "$base/$key" && ! -L "$base/$key" ]] || fail "Name already used"
+            links[$key]="$name"
+            save_profiles ;;
+        default)
+            (( $# == 1 )) || fail "Expected one default profile"
+            links[.default]="$name"
+            save_profiles ;;
+        remove)
+            (( $# == 1 )) || fail "Expected one profile"
+            zmodload zsh/stat
+            local -A before after
+            zstat -H before "$dir"
+            if confirm "Permanently delete $dir and all its contents?"; then
+                check_profile_directory "$dir"
+                zstat -H after "$dir"
+                [[ "$before[device]:$before[inode]" == "$after[device]:$after[inode]" ]] ||
+                    fail "Profile changed during confirmation"
+                for key in ${(k)links}; do
+                    if [[ "${links[$key]}" == "$name" ]]; then unset "links[$key]"; fi
+                done
+                save_profiles
+                rm -rf -- "$dir"
+            else
+                print "Cancelled"
+            fi ;;
+        status) profile_status "$name" ;;
+        launch)
+            if ! whence -p "$provider" >/dev/null; then
+                print -ru2 -- "Error: $provider executable not found in PATH"
+                exit 127
+            fi
+            case "$provider" in
+                claude) export CLAUDE_CONFIG_DIR="$dir" ;;
+                codex) export CODEX_HOME="$dir" ;;
+            esac
+            warn_overrides "$provider"
+            exec "$provider" "$@" ;;
+    esac
+}
+
+profile_command() {
+    local root="$HOME/.ccswitch" op="$1"
+    shift
+    [[ "$HOME" == /* ]] && safe_directory "$root" || fail "Unsafe profile root"
+    [[ "$op" == launch ]] || umask 077
+    if [[ "$op" == list || ( "$op" == status && $# == 0 ) ]]; then
+        (( $# == 0 )) || fail "Unexpected arguments"
+        provider_command "$op" claude
+        provider_command "$op" codex
+    else
+        (( $# )) || fail "Missing provider"
+        provider_command "$op" "$@"
+    fi
+}
+
+check_profile_directory() {
+    safe_directory "$root" && safe_directory "$base" && safe_directory "$1" && [[ -d "$1" ]] ||
+        fail "Unsafe or missing profile directory"
+}
+
+safe_directory() {
+    [[ ! -L "$1" && ( ! -e "$1" || ( -d "$1" && -O "$1" ) ) ]]
+}
+
+take_lock() {
+    safe_file "$1" || fail "Unsafe lock file"
+    : >> "$1"
+    zmodload zsh/system || fail "Zsh system module required for locking"
+    zsystem flock -t 0 -f lock_fd "$1" || fail "Store busy or lock unavailable"
 }
 
 resolve_account_identifier() {
@@ -157,13 +372,17 @@ resolve_account_identifier() {
 
 # Safe JSON write with validation
 write_json() {
-    local file="$1"
-    local content="$2"
+    jq -se 'length == 1 and (.[0] | type == "object")' <<< "$2" >/dev/null || return 1
+    atomic_write "$1" "$2"$'\n'
+}
+
+atomic_write() {
+    local file="$1" content="$2"
+    safe_file "$file" || return 1
     local temp_file
     temp_file=$(mktemp "${file}.XXXXXX") || return 1
     # Explicitly propagate failures even when invoked from an if condition.
-    if ! print -r -- "$content" > "$temp_file" ||
-       ! jq -se 'length == 1 and (.[0] | type == "object")' "$temp_file" >/dev/null ||
+    if ! print -rn -- "$content" > "$temp_file" ||
        ! chmod 600 "$temp_file" ||
        ! mv "$temp_file" "$file"; then
         rm -f "$temp_file"
@@ -182,6 +401,58 @@ check_dependencies() {
     done
 }
 
+# Restrict shared account state to ordinary files owned by this user.
+safe_file() {
+    [[ ! -L "$1" && ( ! -e "$1" || ( -f "$1" && -O "$1" ) ) ]]
+}
+
+prepare_store() {
+    local dir
+    [[ "$HOME" == /* ]] || fail "Expected an absolute home directory"
+    for dir in "$BACKUP_DIR" "$BACKUP_DIR"/{configs,credentials} "$HOME/.claude"; do
+        safe_directory "$dir" ||
+            fail "Unsafe account directory: $dir"
+    done
+    for dir in "$SEQUENCE_FILE" "$HOME/.claude.json" "$HOME/.claude/.claude.json"; do
+        safe_file "$dir" || fail "Unsafe account file: $dir"
+    done
+    if [[ "$action" != doctor && ( "$action" != --list || ! -f "$SEQUENCE_FILE" ) ]]; then
+        setup_directories
+        # Keep this inode stable. The OS releases the lock even on SIGKILL.
+        take_lock "$BACKUP_DIR/.lock"
+    fi
+    safe_file "$PENDING" || fail "Unsafe recovery marker"
+    if [[ -e "$PENDING" && "$action" != --recover ]]; then
+        if [[ "$action" == --list && -f "$SEQUENCE_FILE" ]]; then
+            print -u2 "Warning: switch incomplete. Active account unknown. Run ccswitch --recover."
+        else
+            fail "Pending switch. Close Claude and run ccswitch --recover."
+        fi
+    fi
+    [[ -f "$SEQUENCE_FILE" ]] || return 0
+    jq -es '
+        length == 1 and (.[0] |
+            (.accounts | type == "object") and (.sequence | type == "array") and
+            (.sequence | all(type == "number" and . > 0 and . == floor)) and
+            (.accounts | to_entries | all(
+                (.key | test("^[1-9][0-9]*$")) and
+                (.value.email | type == "string" and length > 0 and
+                    (test("[/[:cntrl:]]") | not)))) and
+            (.pendingAccount == null or
+                (.pendingAccount | type == "string") and .accounts[.pendingAccount] != null) and
+            ((.sequence | map(tostring) | sort) == (.accounts | keys)))
+    ' "$SEQUENCE_FILE" >/dev/null || fail "Invalid account index. Restore sequence.json from a trusted backup."
+    pending_account=$(jq -r '.pendingAccount // empty' "$SEQUENCE_FILE")
+    if [[ -n "$pending_account" ]]; then
+        [[ ! -e "$PENDING" ]] || fail "Conflicting recovery records"
+        case "$action" in
+            --recover) ;;
+            --list) print -u2 "Warning: incomplete account change. Run ccswitch --recover." ;;
+            *) fail "Incomplete account change. Run ccswitch --recover." ;;
+        esac
+    fi
+}
+
 # Setup backup directories
 setup_directories() {
     mkdir -p "$BACKUP_DIR"/{configs,credentials}
@@ -191,8 +462,9 @@ setup_directories() {
 
 # Read the actual login, since native login can invalidate activeAccountNumber.
 load_login() {
-    config_file=$(get_claude_config_path)
+    config_file=$(get_claude_config_path) || fail "Cannot identify the Claude configuration"
     [[ -f "$config_file" ]] || return 0
+    had_config=1
     # Extract only the login once. Listing never needs the full config in Zsh.
     local login filter='select(length == 1 and (.[0] | type == "object")) |
         .[0].oauthAccount // {}'
@@ -234,6 +506,7 @@ load_login() {
         fi
         [[ -n "$saved" ]] || continue
         if matches_login "$saved"; then
+            validate_snapshot "$num" "$saved"
             [[ -z "$current_number" ]] || fail "Multiple backups match this login"
             current_number="$num"
         fi
@@ -251,82 +524,82 @@ matches_login() {
     ' <<< "$1" >/dev/null
 }
 
-# Read credentials based on platform
+# An absent item (errSecItemNotFound, shell status 44) is distinct from
+# denial, a locked Keychain or an unavailable credential store.
+read_secret() {
+    local service="$1" file="$2" value rc
+    case "$platform" in
+        macos)
+            value=$(security find-generic-password -s "$service" -w 2>/dev/null) || {
+                rc=$?
+                (( rc == 44 )) && return 0
+                print -u2 "Cannot read macOS Keychain. Check access and unlock it before retrying."
+                return 1
+            } ;;
+        linux|wsl)
+            safe_file "$file" || return 1
+            [[ -e "$file" ]] || return 0
+            value=$(cat "$file") || return 1 ;;
+        *) return 1 ;;
+    esac
+    # Keep legacy opaque credentials, but reject empty or truncated JSON
+    # without exposing the payload to diagnostics or a process argument.
+    if [[ "$value" != *[![:space:]]* ]] ||
+       { [[ "$value" =~ '^[[:space:]]*[\[{]' ]] &&
+         ! jq -es 'length == 1 and (.[0] | type == "object" and length > 0)' \
+            <<< "$value" >/dev/null 2>&1; }; then
+        print -u2 "Empty or invalid saved credential. Verify the login before continuing."
+        return 1
+    fi
+    print -rn -- "$value"
+}
+
+write_secret() {
+    local service="$1" file="$2" secret="$3"
+    [[ -n "$secret" ]] || return 1
+    case "$platform" in
+        macos)
+            security add-generic-password -U -s "$service" -a "$USER" -w "$secret" 2>/dev/null || {
+                print -u2 "Cannot write macOS Keychain."
+                return 1
+            } ;;
+        linux|wsl)
+            mkdir -p "${file:h}" || return 1
+            atomic_write "$file" "$secret" ;;
+        *) return 1 ;;
+    esac
+}
+
 read_credentials() {
-    local platform
-    platform=$(detect_platform)
-
-    case "$platform" in
-        macos)
-            security find-generic-password -s "Claude Code-credentials" -w 2>/dev/null || echo ""
-            ;;
-        linux|wsl)
-            if [[ -f "$HOME/.claude/.credentials.json" ]]; then
-                cat "$HOME/.claude/.credentials.json"
-            else
-                echo ""
-            fi
-            ;;
-    esac
+    read_secret "Claude Code-credentials" "$HOME/.claude/.credentials.json"
 }
 
-# Write credentials based on platform
 write_credentials() {
-    local credentials="$1"
-    local platform
-    platform=$(detect_platform)
-
-    case "$platform" in
-        macos)
-            security add-generic-password -U -s "Claude Code-credentials" -a "$USER" -w "$credentials" 2>/dev/null
-            ;;
-        linux|wsl)
-            mkdir -p "$HOME/.claude"
-            printf '%s' "$credentials" > "$HOME/.claude/.credentials.json"
-            chmod 600 "$HOME/.claude/.credentials.json"
-            ;;
-    esac
+    write_secret "Claude Code-credentials" "$HOME/.claude/.credentials.json" "$1"
 }
 
-# Read account credentials from backup
 read_account_credentials() {
-    local account_num="$1"
-    local email="$2"
-    local platform
-    platform=$(detect_platform)
-
-    case "$platform" in
-        macos)
-            security find-generic-password -s "Claude Code-Account-${account_num}-${email}" -w 2>/dev/null || echo ""
-            ;;
-        linux|wsl)
-            local cred_file="$BACKUP_DIR/credentials/.claude-credentials-${account_num}-${email}.json"
-            if [[ -f "$cred_file" ]]; then
-                cat "$cred_file"
-            else
-                echo ""
-            fi
-            ;;
-    esac
+    read_secret "Claude Code-Account-$1-$2" "$BACKUP_DIR/credentials/.claude-credentials-$1-$2.json"
 }
 
-# Write account credentials to backup
 write_account_credentials() {
-    local account_num="$1"
-    local email="$2"
-    local credentials="$3"
-    local platform
-    platform=$(detect_platform)
+    local stored
+    write_secret "Claude Code-Account-$1-$2" "$BACKUP_DIR/credentials/.claude-credentials-$1-$2.json" "$3" ||
+        fail "Cannot save credential backup for Account-$1"
+    stored=$(read_account_credentials "$1" "$2") || fail "Cannot read back credential backup"
+    [[ "$stored" == "$3" ]] || fail "Credential backup verification failed for Account-$1"
+}
 
+delete_secret() {
+    local rc
     case "$platform" in
         macos)
-            security add-generic-password -U -s "Claude Code-Account-${account_num}-${email}" -a "$USER" -w "$credentials" 2>/dev/null
-            ;;
-        linux|wsl)
-            local cred_file="$BACKUP_DIR/credentials/.claude-credentials-${account_num}-${email}.json"
-            printf '%s' "$credentials" > "$cred_file"
-            chmod 600 "$cred_file"
-            ;;
+            security delete-generic-password -s "$1" 2>/dev/null || {
+                rc=$?
+                (( rc == 44 )) || return 1
+            } ;;
+        linux|wsl) rm -f "$2" ;;
+        *) return 1 ;;
     esac
 }
 
@@ -336,6 +609,7 @@ read_account_config() {
     local email="$2"
     local config_file="$BACKUP_DIR/configs/.claude-config-${account_num}-${email}.json"
 
+    safe_file "$config_file" || return 1
     [[ -f "$config_file" ]] || return 0
     # Only oauthAccount is used. Never merge history or settings from a snapshot.
     if jq -ecs 'select(length == 1) | .[0] | {oauthAccount}' "$config_file" 2>/dev/null; then
@@ -374,7 +648,9 @@ write_account_config() {
     local config="$3"
     local config_file="$BACKUP_DIR/configs/.claude-config-${account_num}-${email}.json"
 
-    write_json "$config_file" "$config"
+    local snapshot
+    snapshot=$(jq -ce 'select(.oauthAccount | type == "object") | {oauthAccount}' <<< "$config")
+    write_json "$config_file" "$snapshot"
 }
 
 # Initialize sequence.json if it doesn't exist
@@ -405,7 +681,6 @@ get_next_account_number() {
 cmd_add_account() {
     local label="${1:-}" account_num="$current_number" current_creds updated_sequence
     [[ -n "$current_email" ]] || fail "No active Claude account found. Please log in first."
-    setup_directories
     init_sequence_file
     if (( $# )); then
         valid_name "$label" && [[ "$label" != <-> && "$label" != list ]] || fail "Invalid alias"
@@ -432,16 +707,27 @@ cmd_add_account() {
         .activeAccountNumber = ($num | tonumber) |
         .lastUpdated = $now
     ' "$SEQUENCE_FILE")
-    write_account_credentials "$account_num" "$current_email" "$current_creds"
+    check_live_config
+    if [[ -z "$current_number" ]]; then
+        local existing staged
+        existing=$(read_account_credentials "$account_num" "$current_email") ||
+            fail "Cannot verify new backup location"
+        [[ -z "$existing" && ! -e "$BACKUP_DIR/configs/.claude-config-$account_num-$current_email.json" ]] ||
+            fail "Found an unindexed backup. Refusing to overwrite it."
+        staged=$(jq --arg n "$account_num" '.pendingAccount = $n' <<< "$updated_sequence")
+        write_json "$SEQUENCE_FILE" "$staged" || fail "Cannot reserve new account"
+    fi
     write_account_config "$account_num" "$current_email" "$current_config"
-    write_json "$SEQUENCE_FILE" "$updated_sequence"
+    write_account_credentials "$account_num" "$current_email" "$current_creds"
+    write_json "$SEQUENCE_FILE" "$updated_sequence" || fail "Cannot finish saving account. Run ccswitch --recover."
     current_number="$account_num"
     print -r -- "Saved Account $account_num: $current_email"
 }
 
 # Remove account
 cmd_remove_account() {
-    local account_num email
+    local account_num email index_before
+    index_before=$(cat "$SEQUENCE_FILE")
     account_num=$(resolve_account_identifier "$1")
     email=$(jq -r --arg num "$account_num" '.accounts[$num].email' "$SEQUENCE_FILE")
     validate_email_path "$email"
@@ -453,35 +739,59 @@ cmd_remove_account() {
         return
     fi
 
-    # Remove backup files
-    local platform
-    platform=$(detect_platform)
-    case "$platform" in
-        macos)
-            security delete-generic-password -s "Claude Code-Account-${account_num}-${email}" 2>/dev/null || true
-            ;;
-        linux|wsl)
-            rm -f "$BACKUP_DIR/credentials/.claude-credentials-${account_num}-${email}.json"
-            ;;
-    esac
-    rm -f "$BACKUP_DIR/configs/.claude-config-${account_num}-${email}.json"
+    safe_directory "$BACKUP_DIR" && safe_directory "$BACKUP_DIR/configs" &&
+        safe_directory "$BACKUP_DIR/credentials" &&
+        [[ "$(<"$SEQUENCE_FILE")" == "$index_before" ]] || fail "Account store changed during confirmation"
+    # Reserve the change before deleting anything. The credential store is
+    # the source of truth if an interruption leaves the index in progress.
+    local staged
+    staged=$(jq --arg n "$account_num" '.pendingAccount = $n' <<< "$index_before")
+    write_json "$SEQUENCE_FILE" "$staged" || fail "Cannot reserve account removal"
+    if ! delete_secret "Claude Code-Account-${account_num}-${email}" \
+        "$BACKUP_DIR/credentials/.claude-credentials-${account_num}-${email}.json"; then
+        write_json "$SEQUENCE_FILE" "$index_before" || fail "Run ccswitch --recover"
+        fail "Credential deletion failed. Account retained."
+    fi
+    finish_removal "$account_num" "$email"
+}
 
-    # Update sequence.json
+finish_removal() {
+    local account_num="$1" email="$2"
+    rm -f "$BACKUP_DIR/configs/.claude-config-${account_num}-${email}.json" ||
+        fail "Could not remove snapshot. Run ccswitch --recover."
+
     local updated_sequence
     updated_sequence=$(jq --arg num "$account_num" --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '
-        del(.accounts[$num]) |
+        del(.accounts[$num], .pendingAccount) |
         if .activeAccountNumber == ($num | tonumber) then .activeAccountNumber = null else . end |
         .sequence = (.sequence | map(select(. != ($num | tonumber)))) |
         .lastUpdated = $now
     ' "$SEQUENCE_FILE")
 
-    write_json "$SEQUENCE_FILE" "$updated_sequence"
+    write_json "$SEQUENCE_FILE" "$updated_sequence" || fail "Cannot finalize removal. Run ccswitch --recover."
+    print -r -- "Account-$account_num ($email) has been removed"
+}
 
-    echo "Account-$account_num ($email) has been removed"
+recover_account() {
+    local num="$1" email stored saved updated
+    email=$(jq -er --arg n "$num" '.accounts[$n].email' "$SEQUENCE_FILE")
+    validate_email_path "$email"
+    stored=$(read_account_credentials "$num" "$email") || fail "Cannot verify stored credential"
+    if [[ -z "$stored" ]]; then
+        finish_removal "$num" "$email"
+        return
+    fi
+    saved=$(read_account_config "$num" "$email") || fail "Cannot read account snapshot"
+    [[ -n "$saved" ]] || fail "Missing snapshot. Stored credentials left untouched."
+    validate_snapshot "$num" "$saved"
+    updated=$(jq 'del(.pendingAccount)' "$SEQUENCE_FILE")
+    write_json "$SEQUENCE_FILE" "$updated"
+    print "Retained Account-$num with its stored credentials."
 }
 
 cmd_list() {
     if [[ ! -f "$SEQUENCE_FILE" ]]; then
+        [[ -n "${lock_fd:-}" ]] || fail "Account index changed. Retry."
         local response
         [[ -n "$current_email" ]] || fail "No accounts are managed yet. Please log in first."
         print -rn -- "Add current account ($current_email) to managed list? [Y/n] "
@@ -498,6 +808,123 @@ cmd_list() {
         (if (.organizationUuid // "") != "" then " org=\(.organizationUuid)" else "" end) +
         (if ($num | tostring) == $active then " (active)" else "" end)
     ' "$SEQUENCE_FILE"
+}
+
+validate_snapshot() {
+    # Validate before touching the live login. Older accounts lack organizationUuid.
+    jq -e --arg num "$1" --slurpfile index "$SEQUENCE_FILE" '
+        .oauthAccount as $oauth | $index[0].accounts[$num] |
+        .email == $oauth.emailAddress and
+        ((.uuid == null or .uuid == "null") or .uuid == ($oauth.accountUuid // "")) and
+        (.organizationUuid == null or .organizationUuid == ($oauth.organizationUuid // ""))
+    ' <<< "$2" >/dev/null || fail "Invalid login backup for Account-$1"
+}
+
+# The caller supplies local email, creds, saved, merged and updated variables.
+load_target() {
+    local target="$1"
+    email=$(jq -er --arg num "$target" '.accounts[$num].email' "$SEQUENCE_FILE")
+    validate_email_path "$email"
+    creds=$(read_account_credentials "$target" "$email")
+    saved=$(read_account_config "$target" "$email")
+    [[ -n "$creds" && -n "$saved" ]] || fail "Missing backup data for Account-$target"
+    validate_snapshot "$target" "$saved"
+    merged=$(jq -es 'if length != 2 then error("Invalid backup") else . end |
+        .[0].oauthAccount = .[1].oauthAccount | .[0]' <<< "$current_config
+$saved")
+}
+
+prepare_index() {
+    local target="$1"
+    updated=$(jq --arg num "$target" --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '
+        .activeAccountNumber = ($num | tonumber) | .lastUpdated = $now
+    ' "$SEQUENCE_FILE")
+}
+
+config_unchanged() {
+    safe_file "$config_file" || return 1
+    if (( had_config )); then
+        [[ -f "$config_file" && "$(<"$config_file")" == "$current_config" ]]
+    else
+        [[ ! -e "$config_file" ]]
+    fi
+}
+
+check_live_config() {
+    config_unchanged || fail "Claude configuration changed. Retry."
+}
+
+verify_live() {
+    local actual
+    actual=$(read_credentials) && [[ "$actual" == "$1" ]]
+}
+
+rollback_switch() {
+    local live
+    live=$(read_credentials) || return 1
+    if [[ "$live" != "$previous" ]]; then
+        [[ "$live" == "$creds" ]] || return 1
+        if [[ -n "$previous" ]]; then
+            write_credentials "$previous" || return 1
+        else
+            delete_secret "Claude Code-credentials" "$HOME/.claude/.credentials.json" || return 1
+        fi
+        verify_live "$previous" || return 1
+    fi
+    if (( had_config )) && [[ ! -f "$config_file" ]]; then
+        return 1
+    fi
+    if ! config_unchanged; then
+        safe_file "$config_file" || return 1
+        [[ "$(<"$config_file")" == "$merged" ]] || return 1
+        if (( had_config )); then
+            write_json "$config_file" "$current_config" || return 1
+        else
+            rm -f "$config_file" || return 1
+        fi
+    fi
+    return 0
+}
+
+# Reconcile metadata with the exact credential still in the native store.
+# Never guess based on email or replace a third login during recovery.
+cmd_recover() {
+    [[ -f "$PENDING" ]] || fail "No pending switch"
+    local from to live target="" num email creds saved merged updated
+    jq -es 'length == 1 and (.[0] |
+        (.from | test("^([1-9][0-9]*)?$")) and (.to | test("^[1-9][0-9]*$")) and
+        .from != .to)' "$PENDING" >/dev/null || fail "Invalid recovery marker"
+    from=$(jq -r .from "$PENDING")
+    to=$(jq -r .to "$PENDING")
+    live=$(read_credentials) || fail "Cannot check live credentials"
+    if [[ -z "$from$current_email$live" ]]; then
+        rm -f "$PENDING"
+        print "No login was activated."
+        return
+    fi
+    if [[ -n "$current_email" && ( -z "$current_number" ||
+          ( "$current_number" != "$from" && "$current_number" != "$to" ) ) ]]; then
+        fail "Unrelated login detected. Recovery stopped."
+    fi
+    for num in "$from" "$to"; do
+        [[ -n "$num" ]] || continue
+        email=$(jq -er --arg num "$num" '.accounts[$num].email' "$SEQUENCE_FILE")
+        validate_email_path "$email"
+        creds=$(read_account_credentials "$num" "$email") || fail "Cannot check backup"
+        if [[ -n "$live" && "$live" == "$creds" ]]; then
+            [[ -z "$target" ]] || fail "Ambiguous credentials. Recovery stopped."
+            target="$num"
+        fi
+    done
+    [[ -n "$target" ]] || fail "Live credential does not match either backup. No changes made."
+    load_target "$target"
+    prepare_index "$target"
+    [[ "$creds" == "$live" ]] && verify_live "$live" || fail "Login changed. Recovery stopped."
+    check_live_config
+    write_json "$config_file" "$merged"
+    write_json "$SEQUENCE_FILE" "$updated"
+    rm -f "$PENDING"
+    print "Recovered Account-$target. Verify the organization with /status."
 }
 
 cmd_switch() {
@@ -517,48 +944,169 @@ cmd_switch() {
         ' "$SEQUENCE_FILE")
     fi
     [[ "$target" == <-> ]] || fail "Invalid target"
-    if [[ "$target" == "$current_number" && -n "$(read_credentials)" ]]; then
+    local email creds saved merged updated previous
+    previous=$(read_credentials) || fail "Cannot back up the live login. Switch cancelled."
+    if [[ -n "$current_email" && -z "$previous" ]]; then
+        fail "Live credentials missing. Verify the default Claude login before switching."
+    fi
+    if [[ -z "$current_email" && -n "$previous" ]]; then
+        fail "Live credentials have no matching Claude account. Verify your login."
+    fi
+    if [[ "$target" == "$current_number" ]]; then
         print "Account-$target is already active."
         return
     fi
 
-    local email creds saved merged updated previous
-    email=$(jq -er --arg num "$target" '.accounts[$num].email' "$SEQUENCE_FILE")
-    validate_email_path "$email"
-    creds=$(read_account_credentials "$target" "$email")
-    saved=$(read_account_config "$target" "$email")
-    [[ -n "$creds" && -n "$saved" ]] || fail "Missing backup data for Account-$target"
-    # Validate before touching the live login. Older accounts lack organizationUuid.
-    jq -e --arg num "$target" --argjson oauth "$(jq -c '.oauthAccount' <<< "$saved")" '
-        .accounts[$num] |
-        .email == $oauth.emailAddress and
-        ((.uuid == null or .uuid == "null") or .uuid == ($oauth.accountUuid // "")) and
-        (.organizationUuid == null or .organizationUuid == ($oauth.organizationUuid // ""))
-    ' "$SEQUENCE_FILE" >/dev/null || fail "Invalid login backup for Account-$target"
-    merged=$(jq -es 'if length != 2 then error("Invalid backup") else . end |
-        .[0].oauthAccount = .[1].oauthAccount | .[0]' <<< "$current_config
-$saved")
-    previous=$(read_credentials)
+    load_target "$target"
+    check_live_config
     if [[ -n "$current_email" && -z "$current_number" ]]; then
         cmd_add_account
     elif [[ -n "$current_number" && -n "$previous" ]]; then
         write_account_credentials "$current_number" "$current_email" "$previous"
         write_account_config "$current_number" "$current_email" "$current_config"
     fi
-    updated=$(jq --arg num "$target" --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '
-        .activeAccountNumber = ($num | tonumber) | .lastUpdated = $now
-    ' "$SEQUENCE_FILE")
+    prepare_index "$target"
+    # Record only account numbers. A killed process may leave any of the
+    # three stores ahead of the others. No subsequent switch may snapshot
+    # such a mixed state under the wrong identity.
+    local marker latest
+    marker=$(jq -n --arg from "$current_number" --arg to "$target" '{from:$from,to:$to}')
+    latest=$(read_credentials) || fail "Cannot recheck active credentials"
+    [[ "$latest" == "$previous" ]] || fail "Login changed during switch. Retry."
+    check_live_config
+    write_json "$PENDING" "$marker"
     print -u2 "Changing shared Claude authentication may affect other active sessions."
-    write_credentials "$creds"
-    if ! write_json "$config_file" "$merged"; then
-        [[ -z "$previous" ]] || write_credentials "$previous"
-        fail "Could not update Claude configuration. Verify your login."
+    if ! write_credentials "$creds" || ! verify_live "$creds" ||
+       ! config_unchanged || ! write_json "$config_file" "$merged" ||
+       ! write_json "$SEQUENCE_FILE" "$updated"; then
+        if rollback_switch; then
+            rm -f "$PENDING"
+            fail "Switch failed. Previous login preserved."
+        fi
+        fail "Switch incomplete. Close Claude and run ccswitch --recover."
     fi
-    write_json "$SEQUENCE_FILE" "$updated"
+    rm -f "$PENDING"
     print -r -- "Switched to Account-$target ($email)"
     current_number="$target"
     cmd_list
     print "Restart Claude Code and verify your account and organization with /status."
+}
+
+check_private() {
+    local -A info
+    [[ -e "$1" ]] || return 0
+    zstat -H info "$1" || fail "Cannot inspect permissions"
+    (( (info[mode] & 63) == 0 )) || fail "Restrict group and other permissions on $1"
+}
+
+doctor_profiles() (
+    local base="$HOME/.ccswitch/$1" entry
+    profile_command choices "$1" >/dev/null
+    check_private "$HOME/.ccswitch"
+    check_private "$base"
+    check_private "$base/.profiles"
+    for entry in "$base"/*(N); do
+        [[ ! -L "$entry" ]] || fail "Symlink found in $1 profiles"
+        if [[ -d "$entry" ]]; then check_private "$entry"; fi
+    done
+)
+
+# Run read-only validation in a subshell so an unsafe path is reported
+# without skipping the remaining independent checks.
+doctor_shared() (
+    local action=doctor pending_account="" config_file current_config="{}" had_config=0
+    local current_email="" current_number="" current_org="" current_uuid=""
+    local num email saved
+    prepare_store
+    check_private "$BACKUP_DIR"
+    check_private "$BACKUP_DIR/configs"
+    check_private "$BACKUP_DIR/credentials"
+    check_private "$SEQUENCE_FILE"
+    load_login
+    [[ -f "$SEQUENCE_FILE" ]] || return 0
+    for num in $(jq -r '.sequence[]' "$SEQUENCE_FILE"); do
+        email=$(jq -r --arg n "$num" '.accounts[$n].email' "$SEQUENCE_FILE")
+        saved=$(read_account_config "$num" "$email") || fail "Cannot read snapshot $num"
+        [[ -n "$saved" ]] || fail "Missing snapshot $num"
+        validate_snapshot "$num" "$saved"
+        check_private "$BACKUP_DIR/configs/.claude-config-$num-$email.json"
+        if [[ "$platform" != macos ]]; then
+            local file="$BACKUP_DIR/credentials/.claude-credentials-$num-$email.json"
+            safe_file "$file" && [[ -s "$file" ]] || fail "Missing or unsafe credentials for account $num"
+            check_private "$file"
+        fi
+    done
+)
+
+doctor() {
+    local platform provider result=0 cmd
+    platform=$(detect_platform)
+    zmodload zsh/stat || fail "Zsh stat module unavailable"
+    print -r -- "CC Switch $CC_VERSION  Zsh $ZSH_VERSION  $platform"
+    for cmd in jq claude codex; do
+        if whence -p "$cmd" >/dev/null; then
+            print -r -- "OK  $cmd found"
+        else
+            print -r -- "WARN  $cmd missing"
+        fi
+    done
+    if ! zmodload zsh/system; then
+        print "FAIL  zsh/system unavailable"
+        result=1
+    fi
+    if [[ "$platform" == macos ]] && ! whence -p security >/dev/null; then
+        print "FAIL  security missing"
+        result=1
+    fi
+    for provider in claude codex; do
+        warn_overrides "$provider"
+        if doctor_profiles "$provider"; then
+            print -r -- "OK  $provider profile metadata"
+        else
+            print -r -- "FAIL  $provider profile metadata"
+            result=1
+        fi
+    done
+    if ! whence -p jq >/dev/null; then
+        print "SKIP  shared account checks require jq"
+        [[ ! -e "$SEQUENCE_FILE" && ! -e "$PENDING" ]] || result=1
+    elif doctor_shared; then
+        print "OK  shared account files (Keychain not queried)"
+    else
+        print "FAIL  shared account files"
+        result=1
+    fi
+    return "$result"
+}
+
+completion_zsh() {
+    cat <<'COMPLETION'
+# Load after compinit with: source <(ccswitch completion zsh)
+_ccswitch() {
+    emulate -L zsh
+    local -a choices
+    local provider
+    case "$CURRENT:${words[2]}:${words[3]-}" in
+        2:*) choices=(launch profile status doctor switch completion --list --switch
+            --switch-to --add-account --remove-account --recover --help --version) ;;
+        3:profile:*) choices=(add remove list default alias unalias) ;;
+        3:completion:*) choices=(zsh) ;;
+        3:launch:*|3:status:*|4:profile:(add|remove|default|alias|unalias)) choices=(claude codex) ;;
+        4:launch:*|4:status:*|5:profile:(remove|default|alias|unalias))
+            provider="${words[CURRENT-1]}"
+            [[ "$provider" == claude || "$provider" == codex ]] || return 1
+            choices=("${(@f)$(ccswitch __choices "$provider" "$words[3]" 2>/dev/null)}")
+            [[ "$words[2]" != launch ]] || choices+=(--pick --default)
+            [[ "$words[3]" != default ]] || choices+=(--clear) ;;
+        3:(switch|--switch-to|--remove-account):*)
+            choices=("${(@f)$(ccswitch __accounts 2>/dev/null)}")
+            [[ "$words[2]" != switch ]] || choices+=(list) ;;
+        *) return 1 ;;
+    esac
+    compadd -- "${choices[@]}"
+}
+compdef _ccswitch ccswitch
+COMPLETION
 }
 
 show_usage() {
@@ -570,7 +1118,15 @@ CC Switch
   ccswitch --list | --switch | --switch-to <account>
   ccswitch profile list
   ccswitch profile add|remove <claude|codex> <name>
-  ccswitch launch <claude|codex> <name> [native arguments...]
+  ccswitch profile default <provider> [name|--clear]
+  ccswitch profile alias <provider> <name> <alias>
+  ccswitch profile unalias <provider> <alias>
+  ccswitch launch <claude|codex> [name|--pick|--default] [native arguments...]
+  ccswitch status [provider [name]]
+  ccswitch doctor
+  ccswitch completion zsh
+  ccswitch --version
+  ccswitch --recover                         Recover an interrupted account change
   ccswitch --help
 
 Switch changes shared authentication and can affect active sessions.
@@ -585,30 +1141,54 @@ main() {
     local action="${1:-}"
     case "$action" in
         --help|"") show_usage; return ;;
-        launch) profile_command "$@"; return ;;
+        --version) print -r -- "ccswitch $CC_VERSION"; return ;;
+        doctor) (( $# == 1 )) || fail "Usage: ccswitch doctor"; doctor; return ;;
+        completion)
+            [[ $# == 2 && "${2:-}" == zsh ]] || fail "Usage: ccswitch completion zsh"
+            completion_zsh; return ;;
+        __choices) profile_command choices "${2:-}" "${3:-}"; return ;;
+        __accounts)
+            safe_directory "$BACKUP_DIR" && safe_file "$SEQUENCE_FILE" && [[ -f "$SEQUENCE_FILE" ]] || return 1
+            jq -r '.accounts | to_entries[] | (.key, .value.alias // empty, .value.email) |
+                strings | select(test("^[a-zA-Z0-9_.+@-]+$"))' "$SEQUENCE_FILE"; return ;;
+        launch|status) profile_command "$@"; return ;;
         profile)
             shift
             case "${1:-}" in
-                list|add|remove) profile_command "$@" ;;
+                list|add|remove|default|alias|unalias) profile_command "$@" ;;
                 *) fail "Expected profile list, add or remove" ;;
             esac
             return ;;
-        switch|--switch|--switch-to|--list|--add-account|--remove-account) shift ;;
+        switch|--switch|--switch-to|--recover|--list|--add-account|--remove-account) shift ;;
         *) fail "Unknown command: $action (see --help)" ;;
     esac
 
     umask 077
     check_dependencies
+    local platform
+    platform=$(detect_platform)
     local current_email="" current_number="" current_uuid="" current_org=""
-    local current_config="{}" config_file
+    local current_config="{}" config_file had_config=0
     (( $# <= 1 )) || fail "Too many arguments (see --help)"
     if [[ "$action" == switch && "${1:-}" == list ]]; then
         action=--list
     fi
+    local lock_fd pending_account=""
+    prepare_store
+    if [[ -n "$pending_account" && "$action" == --recover ]]; then
+        (( $# == 0 )) || fail "Usage: ccswitch --recover"
+        recover_account "$pending_account"
+        return
+    fi
     load_login
     case "$action" in
         --add-account) cmd_add_account "$@" ;;
-        --list) cmd_list ;;
+        --recover)
+            (( $# == 0 )) || fail "Usage: ccswitch --recover"
+            cmd_recover ;;
+        --list)
+            [[ ! -e "$PENDING" && -z "$pending_account" ]] || current_number=""
+            cmd_list ;;
         *)
             [[ -f "$SEQUENCE_FILE" ]] || fail "No accounts are managed yet"
             case "$action" in
