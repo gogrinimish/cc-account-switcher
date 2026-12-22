@@ -16,28 +16,42 @@ Use Zsh (the bundled macOS shell works) and install the CLIs you plan to launch 
 Shared Claude account commands also require `jq` (`brew install jq` on macOS or
 `sudo apt install zsh jq` on Ubuntu/Debian and WSL).
 
-If you don't have a checkout yet, clone this repository:
+### Install or upgrade
+
+For a first install, clone the repository and run the installer as your user.
 
 ```zsh
 git clone https://github.com/gogrinimish/cc-account-switcher.git
 cd cc-account-switcher
+./install.sh
 ```
 
-If you already have a checkout, use the script from the branch you want to test.
-Run the commands below from the repository root. Do not download a script into
-an existing checkout.
+**Open a new Zsh terminal**, run `ccswitch --help`, then type `ccswitch lau`
+and press Tab. It should complete to `ccswitch launch`.
+
+For an existing checkout on `main`, run these commands from the repository
+root, then open a new terminal.
 
 ```zsh
-/bin/zsh ./ccswitch.sh --help
-
-# Optional installation as ccswitch
-mkdir -p "$HOME/.local/bin"
-install -m 755 ccswitch.sh "$HOME/.local/bin/ccswitch"
-export PATH="$HOME/.local/bin:$PATH"
+git pull --ff-only
+./install.sh
 ```
 
-Keep the PATH line in `~/.zshrc` if needed. To upgrade, replace the script and
-run `ccswitch --list`. Keep `~/.claude-switch-backup/` and existing Keychain
+The installer copies the current checkout's script to `~/.local/bin/ccswitch`
+and writes `~/.local/share/ccswitch/init.zsh`. It adds one line to the end of
+`~/.zshrc` (or `$ZDOTDIR/.zshrc` when exported) to load that file. The file
+puts `~/.local/bin` first on PATH and enables Tab completion, reusing your
+shell's completion system if it is already active. The installer backs up
+an existing startup file before changing it and prints the backup path.
+Running it again refreshes the installed files without duplicating the line.
+
+If you manage your own dotfiles or use a symlinked `.zshrc`, run
+`./install.sh --no-zshrc` and add the line it prints after your shell
+framework. You can also run `./ccswitch.sh --help` directly from a checkout.
+
+### Migrating existing accounts
+
+Keep `~/.claude-switch-backup/` and existing Keychain
 entries in place. Old account numbers, sequence order and backup names still
 work. No credentials are migrated to launch profiles. To label an existing login,
 verify the active organization in Claude, close Claude and run `ccswitch --add-account team`.
@@ -95,9 +109,22 @@ change a shared CLI installation.
 
 ### Choose a profile by directory
 
-Bind a project or parent directory once. Run `ccswitch launch <provider>`
-from any directory below it. Both providers support independent mappings.
-These examples assume you already created the named profiles.
+Bind a project or parent directory once. Omit the directory to bind the
+current folder. Use a launch profile or alias from `ccswitch profile list`.
+Shared Claude logins from `ccswitch switch list` are separate. If you only
+have a shared login, create a profile with `ccswitch profile add claude team`
+and sign in through Claude on first launch.
+
+```zsh
+# From the project folder
+ccswitch bind claude team
+ccswitch bindings claude
+ccswitch launch claude
+```
+
+The binding applies to `ccswitch launch` in this folder and its subfolders.
+Running `claude` or `codex` directly bypasses CC Switch. Each provider has
+its own mappings. You can also specify directories explicitly.
 
 ```zsh
 ccswitch bind codex personal "$HOME/PersonalProjects"
@@ -197,21 +224,21 @@ An empty installation needs no setup before running doctor.
 
 ### Zsh tab completion
 
-Use an executable or function named `ccswitch`. Zsh normally expands aliases
-before matching completions. Add the following to the end of `~/.zshrc`,
-after your shell framework, and start a new terminal.
+The [installer](#install-or-upgrade) sets up completion automatically.
+If Tab does nothing or a new command is missing, check the active shell.
 
 ```zsh
-# Only if using a checkout instead of the installed executable
-# function ccswitch { "$HOME/path/to/cc-account-switcher/ccswitch.sh" "$@" }
-
-if [[ -o interactive ]]; then
-  if (( ! $+functions[compdef] )); then
-    autoload -Uz compinit && compinit
-  fi
-  source <(ccswitch completion zsh)
-fi
+whence -va ccswitch
+print -r -- "${_comps[ccswitch]-missing}"
 ```
+
+With the installer, the first result should point to `~/.local/bin/ccswitch`
+and the second should print `_ccswitch`. An old alias or shell function can
+take precedence. If you are moving to the installed copy, remove the old
+`ccswitch` alias or function and any manual `source <(ccswitch completion zsh)`
+line from your startup file. Keep the installer line after your shell
+framework and open a new terminal. If you prefer a checkout function,
+keep it and load `source <(ccswitch completion zsh)` after `compinit`.
 
 Type `ccswitch lau` and press Tab. Completion suggests commands, providers,
 binding directories, applicable profile names and aliases, and shared account selectors. It reads local metadata only. It stops at the
@@ -336,6 +363,8 @@ competing writers, failed replacements, failed rollback and a forced exit
 between credential activation and configuration replacement. The suite
 also tests a terminal picker with `zsh/zpty`, profile metadata failures,
 redacted status responses, doctor checks and completion candidates.
+It also tests repeat installation, startup file backups and real Tab
+completion in a fresh interactive Zsh with a temporary home.
 
 For a live check, record your default identities first. Open two terminals in
 the same checkout. Launch Claude team and enterprise separately, sign in with

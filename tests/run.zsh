@@ -3,6 +3,7 @@ set -euo pipefail
 unsetopt BG_NICE
 cc=${0:A:h:h}/ccswitch.sh
 /bin/zsh -n "$cc"
+/bin/zsh "${cc:h}/tests/install.zsh"
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 export HOME="$tmp/Test Home" ZDOTDIR="$tmp" USER=test
@@ -291,6 +292,8 @@ done
 expect_failure 1 profile add other x
 expect_failure 1 launch other x
 expect_failure 1 launch claude missing
+expect_failure 1 bind claude fifth
+[[ "$(<"$tmp/out")" == *'ccswitch profile add claude'* ]]
 for provider in claude codex; do
     "$cc" profile add "$provider" my-team
     "$cc" profile add "$provider" personal
@@ -435,13 +438,22 @@ ln -s "$project-other" "$project/outside"
 ln -s "$nested" "$project-other/inside"
 expect_failure 1 launch codex --auto
 expect_failure 1 bind other corp "$project"
+expect_failure 1 bind claude
+expect_failure 1 bind claude my-team . extra
+expect_failure 1 bind claude my-team ''
+expect_failure 1 bind claude fifth
+[[ "$(<"$tmp/out")" == *'ccswitch profile list'* ]]
+[[ ! -e "$root/claude/.bindings" ]]
 expect_failure 1 bind codex unknown "$project"
 expect_failure 1 bind codex personal "$project/missing"
 expect_failure 1 bind codex personal "$project"$'\n'
 "$cc" bind codex corp .
 "$cc" bind codex my-team "$nested"
 "$cc" bind codex --deny "$project/blocked"
-"$cc" bind claude my-team .
+"$cc" bind claude --deny
+expect_failure 1 launch claude --auto
+"$cc" bind claude my-team
+[[ "$("$cc" bindings claude)" == "claude my-team ${project:A}" ]]
 [[ "$("$cc" bindings codex)" == *"codex personal ${project:A}"* ]]
 [[ "$("$cc" bindings)" == *'claude my-team'*'codex personal'* ]]
 expect_failure 1 profile remove codex personal <<< y

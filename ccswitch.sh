@@ -287,10 +287,13 @@ provider_command() {
         valid_name "$name" && (( $# == 1 )) || fail "Usage: ccswitch profile add <provider> <name>"
         mkdir -p "$base"
         chmod 700 "$root" "$base"
+    elif [[ "$op" == bind ]]; then
+        (( $# == 1 || $# == 2 )) || fail "Usage: ccswitch bind <provider> <profile|--deny> [directory]"
+        local binding_dir="${2-.}"
     fi
     case "$op" in
         add|remove|alias|unalias|default|bind|unbind)
-            [[ -d "$base" ]] || fail "No profiles for $provider"
+            [[ -d "$base" ]] || fail "No $provider launch profiles. Use ccswitch profile add $provider <name>"
             take_lock "$base/.lock" ;;
     esac
     case "$op" in
@@ -308,10 +311,9 @@ provider_command() {
             update_binding "$name"
             return ;;
         bind)
-            (( $# == 2 )) || fail "Usage: ccswitch bind <provider> <name|--deny> <directory>"
             load_bindings
             if [[ "$name" == --deny ]]; then
-                update_binding "$2" --deny
+                update_binding "$binding_dir" --deny
                 return
             fi ;;
     esac
@@ -389,11 +391,11 @@ provider_command() {
     case "$op" in
         bind|launch|status|default) name="${links[$name]:-$name}" ;;
     esac
-    (( ${profiles[(Ie)$name]} )) || fail "Unknown profile. Use the exact name from profile list"
+    (( ${profiles[(Ie)$name]} )) || fail "Unknown $provider profile. See ccswitch profile list"
     dir="$base/$name"
     check_profile_directory "$dir"
     case "$op" in
-        bind) update_binding "$2" "$name" ;;
+        bind) update_binding "$binding_dir" "$name" ;;
         alias)
             key="${2-}"
             (( $# == 2 )) && valid_name "$key" || fail "Usage: ccswitch profile alias <provider> <name> <alias>"
@@ -1236,7 +1238,7 @@ CC Switch
   ccswitch profile default <provider> [name|--clear]
   ccswitch profile alias <provider> <name> <alias>
   ccswitch profile unalias <provider> <alias>
-  ccswitch bind <provider> <name|--deny> <directory>
+  ccswitch bind <provider> <profile|--deny> [directory]   Defaults to the current directory
   ccswitch unbind <provider> <directory>
   ccswitch bindings [provider]
   ccswitch launch <claude|codex> [name|--auto|--pick|--default] [native arguments...]
