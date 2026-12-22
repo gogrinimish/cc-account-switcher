@@ -427,6 +427,77 @@ mv "$tmp/bin/codex" saved-cli
 [[ "$("$cc" status codex personal)" == *'CLI missing'* ]]
 mv saved-cli "$tmp/bin/codex"
 rm "$root/claude/link"
+# Automatic selection resolves physical, component-bounded directory roots.
+project="$PWD"
+nested="$project/client [1]*"
+mkdir -p "$nested/src" "$project/blocked" "$project-other"
+ln -s "$project-other" "$project/outside"
+ln -s "$nested" "$project-other/inside"
+expect_failure 1 launch codex --auto
+expect_failure 1 bind other corp "$project"
+expect_failure 1 bind codex unknown "$project"
+expect_failure 1 bind codex personal "$project/missing"
+expect_failure 1 bind codex personal "$project"$'\n'
+"$cc" bind codex corp .
+"$cc" bind codex my-team "$nested"
+"$cc" bind codex --deny "$project/blocked"
+"$cc" bind claude my-team .
+[[ "$("$cc" bindings codex)" == *"codex personal ${project:A}"* ]]
+[[ "$("$cc" bindings)" == *'claude my-team'*'codex personal'* ]]
+expect_failure 1 profile remove codex personal <<< y
+"$cc" launch codex --auto exec 'hello world' ''
+printf '%s\0' exec 'hello world' '' > expected
+/usr/bin/cmp expected "$root/codex/personal/args"
+"$cc" launch claude
+[[ "$(<"$root/claude/my-team/cwd")" == "$PWD" ]]
+cd "$nested/src"
+"$cc" launch codex
+[[ "$(<"$root/codex/my-team/cwd")" == "$PWD" ]]
+cd "$project-other"
+expect_failure 1 launch codex --auto
+expect_failure 1 launch codex </dev/null
+# No silent default in an unmatched directory. The first menu item is my-team.
+zpty chooser 'trap - EXIT; exec "$cc" launch codex'
+zpty -w chooser 1
+while zpty -r chooser chunk; do :; done
+zpty -d chooser
+[[ "$(<"$root/codex/my-team/cwd")" == "$PWD" ]]
+cd "$project/outside"
+expect_failure 1 launch codex --auto
+cd "$project-other/inside"
+"$cc" launch codex --auto exec nested
+printf '%s\0' exec nested > expected
+/usr/bin/cmp expected "$root/codex/my-team/args"
+cd "$project/blocked"
+expect_failure 1 launch codex </dev/null
+expect_failure 1 launch codex --auto
+"$cc" launch codex my-team --help
+"$cc" bind codex personal .
+"$cc" launch codex --auto
+[[ "$(<"$root/codex/personal/cwd")" == "$PWD" ]]
+cd "$project"
+FAIL_DEST="$root/codex/.bindings" expect_failure 1 bind codex my-team .
+"$cc" launch codex --auto
+[[ "$(<"$root/codex/personal/cwd")" == "$PWD" ]]
+"$cc" unbind codex blocked
+"$cc" unbind codex "$nested"
+"$cc" unbind claude .
+mv "$root/codex/.bindings" saved-bindings
+ln -s "$PWD/saved-bindings" "$root/codex/.bindings"
+expect_failure 1 launch codex --auto
+rm "$root/codex/.bindings"
+(umask 077; print -r -- "missing ${project:A}" > "$root/codex/.bindings")
+expect_failure 1 launch codex
+expect_failure 1 doctor
+mv saved-bindings "$root/codex/.bindings"
+"$cc" doctor > report
+"$cc" unbind codex .
+expect_failure 1 unbind codex .
+expect_failure 1 launch codex --auto
+"$cc" launch codex
+[[ "$(<"$root/codex/personal/cwd")" == "$PWD" ]]
+print "Binding tests passed"
+
 "$cc" doctor > report
 if [[ -f "${config:-}" ]]; then
     mv "$config" saved-config
@@ -452,6 +523,9 @@ source ./completion
 words=(ccswitch launch claude '')
 CURRENT=4
 [[ "$(_ccswitch)" == *my-team*home* ]]
+[[ "$(_ccswitch)" == *--auto* ]]
+words=(ccswitch bind codex '')
+[[ "$(_ccswitch)" == *personal*--deny* ]]
 words=(ccswitch profile unalias codex '')
 CURRENT=5
 [[ "$(_ccswitch)" == *corp* && "$(_ccswitch)" != *personal* ]]

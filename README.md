@@ -93,10 +93,52 @@ ccswitch launch codex work exec "Review this code"
 Native commands retain their normal side effects. For example, an update can
 change a shared CLI installation.
 
+### Choose a profile by directory
+
+Bind a project or parent directory once. Run `ccswitch launch <provider>`
+from any directory below it. Both providers support independent mappings.
+These examples assume you already created the named profiles.
+
+```zsh
+ccswitch bind codex personal "$HOME/PersonalProjects"
+ccswitch bind claude team "$HOME/PersonalProjects/client"
+ccswitch bind codex --deny "$HOME/Work"
+ccswitch bindings
+ccswitch bindings codex
+
+cd "$HOME/PersonalProjects"
+ccswitch launch codex                       # uses personal
+ccswitch launch codex --auto resume --last  # require a match and forward arguments
+ccswitch launch codex --pick                # choose a profile explicitly
+
+# Replace a block when the work profile is ready, or remove a binding
+ccswitch bind codex work "$HOME/Work"
+ccswitch unbind codex "$HOME/Work"
+```
+
+- The most specific matching directory wins. Paths are resolved physically,
+  so a symlink to a different project follows the destination. A binding
+  applies to the launch directory, even if native arguments later change it.
+- When a provider has bindings, an unmatched directory opens the picker in
+  a terminal. It never silently selects a default. `--auto` requires a
+  matching binding and never prompts.
+- A `--deny` binding stops automatic selection, including the picker fallback.
+  A more specific binding can override it. Explicit names, `--pick` and
+  `--default` still work. Unbinding a directory can expose a parent binding.
+- These rules apply only to CC Switch. Direct `codex` and `claude` commands
+  bypass them. No provider shell functions or project files are required.
+
+CC Switch stores each provider's bindings in `~/.ccswitch/<provider>/.bindings`.
+Aliases resolve to the profile's original name when binding. Repeating
+`bind` on the same directory replaces its mapping. Unbind a profile's
+directories before removing it. Use the stored absolute path to unbind a
+directory that has moved. `ccswitch doctor` checks for stale mappings.
+
 ### Defaults, aliases and interactive selection
 
-`ccswitch launch claude` and `ccswitch launch codex` use that provider's
-saved default. With no default, a numbered menu opens in a terminal.
+For providers without bindings, `ccswitch launch claude` and
+`ccswitch launch codex` use the saved default. With no default, a numbered
+menu opens in a terminal.
 Press Enter to cancel. A noninteractive launch with no selection fails
 without consuming stdin. Use an explicit name or `--default` in scripts.
 
@@ -114,7 +156,7 @@ ccswitch profile default claude --clear
 ccswitch profile unalias claude corp
 ```
 
-`--pick` always opens the menu. Everything after a name, alias, `--pick` or
+`--pick` always opens the menu. Everything after a name, alias, `--auto`, `--pick` or
 `--default` goes to the CLI. Defaults only affect `ccswitch launch`. Running
 `claude` or `codex` directly still uses the CLI's ordinary configuration.
 
@@ -155,16 +197,24 @@ An empty installation needs no setup before running doctor.
 
 ### Zsh tab completion
 
-After installing the executable as `ccswitch`, put the following in `~/.zshrc`
-after your shell framework initializes completion. If needed, initialize it
-first with `autoload -Uz compinit && compinit`.
+Use an executable or function named `ccswitch`. Zsh normally expands aliases
+before matching completions. Add the following to the end of `~/.zshrc`,
+after your shell framework, and start a new terminal.
 
 ```zsh
-source <(ccswitch completion zsh)
+# Only if using a checkout instead of the installed executable
+# function ccswitch { "$HOME/path/to/cc-account-switcher/ccswitch.sh" "$@" }
+
+if [[ -o interactive ]]; then
+  if (( ! $+functions[compdef] )); then
+    autoload -Uz compinit && compinit
+  fi
+  source <(ccswitch completion zsh)
+fi
 ```
 
-Completion suggests commands, providers, applicable profile names and aliases,
-and shared account selectors. It reads local metadata only. It stops at the
+Type `ccswitch lau` and press Tab. Completion suggests commands, providers,
+binding directories, applicable profile names and aliases, and shared account selectors. It reads local metadata only. It stops at the
 provider's native arguments.
 
 ### Remove a profile

@@ -149,6 +149,81 @@ pick_profile() {
     fail "Invalid selection"
 }
 
+# Bindings are data in a private provider file. Never source project files.
+# Split only at the first space so directory names can include spaces.
+load_bindings() {
+    local line target directory
+    safe_file "$binding_file" || fail "Unsafe binding file for $provider"
+    [[ -e "$binding_file" ]] || return 0
+    check_private "$binding_file"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        target="${line%% *}"
+        directory="${line#* }"
+        [[ "$target" == --deny ]] || valid_name "$target" || fail "Invalid binding for $provider"
+        [[ "$directory" == /* && "$directory" != *[[:cntrl:]]* &&
+           "$directory" == "${directory:a}" ]] || fail "Invalid binding directory"
+        (( ! ${roots[(Ie)$directory]} )) || fail "Duplicate directory binding"
+        roots+=("$directory")
+        targets+=("$target")
+    done < "$binding_file" || fail "Cannot read $provider bindings"
+}
+
+update_binding() {
+    local directory="$1" target="${2-}" content="" i
+    [[ -n "$directory" && "$directory" != *[[:cntrl:]]* ]] || fail "Expected a directory"
+    if [[ -n "$target" ]]; then
+        [[ -d "$directory" ]] || fail "Directory does not exist: $directory"
+        directory="${directory:A}"
+        [[ "$directory" != *[[:cntrl:]]* ]] || fail "Unsupported directory name"
+        i=${roots[(Ie)$directory]}
+        (( i )) || i=$(( $#roots + 1 ))
+        roots[i]="$directory"
+        targets[i]="$target"
+    else
+        # Allow removing a stored absolute path after a directory disappears.
+        i=${roots[(Ie)${directory:a}]}
+        (( i )) || i=${roots[(Ie)${directory:A}]}
+        (( i )) || fail "No binding for that directory"
+        targets[i]=""
+    fi
+    for (( i=1; i <= $#roots; i++ )); do
+        [[ -n "$targets[i]" ]] || continue
+        content+="$targets[i] $roots[i]"$'\n'
+    done
+    atomic_write "$binding_file" "$content" || fail "Cannot save $provider bindings"
+}
+
+resolve_binding() {
+    local here="${PWD:A}" best="" i
+    [[ "$here" -ef . ]] || fail "Cannot determine the current directory"
+    selected=""
+    for (( i=1; i <= $#roots; i++ )); do
+        if [[ "$here/" == "${roots[i]%/}/"* && ${#roots[i]} -gt ${#best} ]]; then
+            best="$roots[i]"
+            selected="$targets[i]"
+        fi
+    done
+    [[ "$selected" != --deny ]] || fail "Automatic $provider launch disabled for $best"
+    if [[ -n "$selected" ]]; then
+        (( ${profiles[(Ie)$selected]} )) || fail "Bound profile missing: $selected"
+    fi
+}
+
+select_launch_profile() {
+    local selected
+    load_bindings
+    resolve_binding
+    if [[ -n "$selected" ]]; then
+        name="$selected"
+    elif [[ "$name" == --auto ]]; then
+        fail "No $provider binding for this directory"
+    elif (( $#roots == 0 )) && [[ -n "${links[.default]-}" ]]; then
+        name="${links[.default]}"
+    else
+        pick_profile
+    fi
+}
+
 warn_overrides() {
     local key
     local -a overrides
@@ -203,7 +278,8 @@ provider_command() {
     local op="$1" provider="$2" name="${3-}" key item dir lock_fd
     shift 2
     local base="$root/$provider" map_file="$root/$provider/.profiles"
-    local -a profiles=()
+    local binding_file="$base/.bindings"
+    local -a profiles=() roots=() targets=()
     local -A links=()
     [[ "$provider" == claude || "$provider" == codex ]] || fail "Expected claude or codex"
     safe_directory "$base" || fail "Unsafe provider directory"
@@ -213,12 +289,44 @@ provider_command() {
         chmod 700 "$root" "$base"
     fi
     case "$op" in
-        add|remove|alias|unalias|default)
+        add|remove|alias|unalias|default|bind|unbind)
             [[ -d "$base" ]] || fail "No profiles for $provider"
             take_lock "$base/.lock" ;;
     esac
+    case "$op" in
+        bindings)
+            (( $# == 0 )) || fail "Usage: ccswitch bindings [provider]"
+            load_bindings
+            local i
+            for (( i=1; i <= $#roots; i++ )); do
+                print -r -- "$provider $targets[i] $roots[i]"
+            done
+            return 0 ;;
+        unbind)
+            (( $# == 1 )) || fail "Usage: ccswitch unbind <provider> <directory>"
+            load_bindings
+            update_binding "$name"
+            return ;;
+        bind)
+            (( $# == 2 )) || fail "Usage: ccswitch bind <provider> <name|--deny> <directory>"
+            load_bindings
+            if [[ "$name" == --deny ]]; then
+                update_binding "$2" --deny
+                return
+            fi ;;
+    esac
     load_profiles
     case "$op" in
+        check-bindings)
+            load_bindings
+            local i
+            for (( i=1; i <= $#roots; i++ )); do
+                [[ -d "$roots[i]" && "${roots[i]:A}" == "$roots[i]" ]] ||
+                    fail "Missing or changed binding directory: $roots[i]"
+                [[ "$targets[i]" == --deny ]] || (( ${profiles[(Ie)$targets[i]]} )) ||
+                    fail "Missing bound profile: $targets[i]"
+            done
+            return 0 ;;
         choices)
             if [[ "$name" != unalias ]]; then
                 for item in "${profiles[@]}"; do print -r -- "$item"; done
@@ -265,11 +373,12 @@ provider_command() {
             return ;;
         launch)
             if (( $# == 0 )); then
-                name="${links[.default]:---pick}"
+                select_launch_profile
             else
                 shift
             fi
             case "$name" in
+                --auto) select_launch_profile ;;
                 --pick) pick_profile ;;
                 --default) name="${links[.default]-}"
                     [[ -n "$name" ]] || fail "No default for $provider" ;;
@@ -278,12 +387,13 @@ provider_command() {
 
     valid_name "$name" || fail "Invalid profile name"
     case "$op" in
-        launch|status|default) name="${links[$name]:-$name}" ;;
+        bind|launch|status|default) name="${links[$name]:-$name}" ;;
     esac
     (( ${profiles[(Ie)$name]} )) || fail "Unknown profile. Use the exact name from profile list"
     dir="$base/$name"
     check_profile_directory "$dir"
     case "$op" in
+        bind) update_binding "$2" "$name" ;;
         alias)
             key="${2-}"
             (( $# == 2 )) && valid_name "$key" || fail "Usage: ccswitch profile alias <provider> <name> <alias>"
@@ -296,6 +406,8 @@ provider_command() {
             save_profiles ;;
         remove)
             (( $# == 1 )) || fail "Expected one profile"
+            load_bindings
+            (( ! ${targets[(Ie)$name]} )) || fail "Unbind this profile first. See ccswitch bindings $provider"
             zmodload zsh/stat
             local -A before after
             zstat -H before "$dir"
@@ -332,7 +444,7 @@ profile_command() {
     shift
     [[ "$HOME" == /* ]] && safe_directory "$root" || fail "Unsafe profile root"
     [[ "$op" == launch ]] || umask 077
-    if [[ "$op" == list || ( "$op" == status && $# == 0 ) ]]; then
+    if [[ "$op" == list || ( ( "$op" == status || "$op" == bindings ) && $# == 0 ) ]]; then
         (( $# == 0 )) || fail "Unexpected arguments"
         provider_command "$op" claude
         provider_command "$op" codex
@@ -995,13 +1107,14 @@ cmd_switch() {
 check_private() {
     local -A info
     [[ -e "$1" ]] || return 0
+    zmodload zsh/stat || fail "Zsh stat module unavailable"
     zstat -H info "$1" || fail "Cannot inspect permissions"
     (( (info[mode] & 63) == 0 )) || fail "Restrict group and other permissions on $1"
 }
 
 doctor_profiles() (
     local base="$HOME/.ccswitch/$1" entry
-    profile_command choices "$1" >/dev/null
+    profile_command check-bindings "$1"
     check_private "$HOME/.ccswitch"
     check_private "$base"
     check_private "$base/.profiles"
@@ -1087,16 +1200,18 @@ _ccswitch() {
     local -a choices
     local provider
     case "$CURRENT:${words[2]}:${words[3]-}" in
-        2:*) choices=(launch profile status doctor switch completion --list --switch
+        2:*) choices=(launch profile bind bindings unbind status doctor switch completion --list --switch
             --switch-to --add-account --remove-account --recover --help --version) ;;
         3:profile:*) choices=(add remove list default alias unalias) ;;
         3:completion:*) choices=(zsh) ;;
-        3:launch:*|3:status:*|4:profile:(add|remove|default|alias|unalias)) choices=(claude codex) ;;
-        4:launch:*|4:status:*|5:profile:(remove|default|alias|unalias))
+        3:(launch|status|bind|bindings|unbind):*|4:profile:(add|remove|default|alias|unalias)) choices=(claude codex) ;;
+        5:bind:*|4:unbind:*) _directories; return ;;
+        4:(launch|status|bind):*|5:profile:(remove|default|alias|unalias))
             provider="${words[CURRENT-1]}"
             [[ "$provider" == claude || "$provider" == codex ]] || return 1
             choices=("${(@f)$(ccswitch __choices "$provider" "$words[3]" 2>/dev/null)}")
-            [[ "$words[2]" != launch ]] || choices+=(--pick --default)
+            [[ "$words[2]" != launch ]] || choices+=(--auto --pick --default)
+            [[ "$words[2]" != bind ]] || choices+=(--deny)
             [[ "$words[3]" != default ]] || choices+=(--clear) ;;
         3:(switch|--switch-to|--remove-account):*)
             choices=("${(@f)$(ccswitch __accounts 2>/dev/null)}")
@@ -1121,7 +1236,10 @@ CC Switch
   ccswitch profile default <provider> [name|--clear]
   ccswitch profile alias <provider> <name> <alias>
   ccswitch profile unalias <provider> <alias>
-  ccswitch launch <claude|codex> [name|--pick|--default] [native arguments...]
+  ccswitch bind <provider> <name|--deny> <directory>
+  ccswitch unbind <provider> <directory>
+  ccswitch bindings [provider]
+  ccswitch launch <claude|codex> [name|--auto|--pick|--default] [native arguments...]
   ccswitch status [provider [name]]
   ccswitch doctor
   ccswitch completion zsh
@@ -1151,7 +1269,7 @@ main() {
             safe_directory "$BACKUP_DIR" && safe_file "$SEQUENCE_FILE" && [[ -f "$SEQUENCE_FILE" ]] || return 1
             jq -r '.accounts | to_entries[] | (.key, .value.alias // empty, .value.email) |
                 strings | select(test("^[a-zA-Z0-9_.+@-]+$"))' "$SEQUENCE_FILE"; return ;;
-        launch|status) profile_command "$@"; return ;;
+        launch|status|bind|unbind|bindings) profile_command "$@"; return ;;
         profile)
             shift
             case "${1:-}" in
